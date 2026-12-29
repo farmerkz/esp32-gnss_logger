@@ -77,7 +77,7 @@ static const char INDEX_HTML[] =
 "</style></head><body>"
 "<div class=\"header\"><h1>🛰 ESP32 GNSS Control</h1><button class=\"btn btn-danger\" onclick=\"rb()\">🔄 Перезагрузить</button></div>"
 "<div id=\"warn_banner\" class=\"banner-err\">⚠️ Внимание! Обнаружена ошибка оборудования (SD/GNSS). Запись треков остановлена. Используйте Web-интерфейс для диагностики и обновления.</div>"
-"<div id=\"wardriving_banner\" class=\"banner-err\" style=\"background:rgba(234,179,8,0.12);border-color:var(--warn);color:#fef08a;\">ℹ️ WiFi-сканирование (Wardriving) отключено в режиме веб-сервера. Запись GPX-треков активна.</div>"
+"<div id=\"wardriving_banner\" class=\"banner-err\" style=\"background:rgba(234,179,8,0.12);border-color:var(--warn);color:#fef08a;\">ℹ️ При подключении к домашней Wi-Fi AP сканирование эфира (Wardriving) приостановлено. Запись GPX-треков активна.</div>"
 "<div class=\"nav\">"
 "<button class=\"active\" onclick=\"t('dash',this)\">Дашборд & Чек-лист</button>"
 "<button onclick=\"t('cfg',this)\">⚙️ Конфигурация</button>"
@@ -197,9 +197,10 @@ static const char INDEX_HTML[] =
 "document.getElementById('fix').innerText=d.fix?'3D FIX':'No Fix';"
 "document.getElementById('pos').innerText=d.fix?(d.lat.toFixed(5)+', '+d.lon.toFixed(5)):'-';"
 "document.getElementById('sat').innerText=d.sats||'0';"
+"function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;');}"
 "if(d.ota_status){let os=d.ota_status;"
 "document.getElementById('ota_src').innerText=os.source||'Нет';"
-"document.getElementById('ota_dl').innerHTML=os.download_ok?'<span class=\"badge-ok\">🟢 Успешно</span>':(os.source!=='Нет'?'<span class=\"badge-err\">🔴 Ошибка ('+os.error_msg+')</span>':'-');"
+"document.getElementById('ota_dl').innerHTML=os.download_ok?'<span class=\"badge-ok\">🟢 Успешно</span>':(os.source!=='Нет'?'<span class=\"badge-err\">🔴 Ошибка ('+esc(os.error_msg)+')</span>':'-');"
 "let bt_str='-';"
 "if(os.pending_verify){bt_str='<span style=\"color:var(--warn);font-weight:bold;\">🟡 Ожидание проверки</span>';}"
 "else if(os.first_boot_ok){bt_str='<span class=\"badge-ok\">🟢 Успешно</span>';}"
@@ -383,8 +384,8 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     }
 
     ubx_nav_pvt_t pvt;
-    /* D-5: проверяем не только наличие данных, но и валидность 3D-фикса */
-    bool fix_ok = app_gnss_get_latest_pvt(&pvt) && app_gnss_is_fix_valid();
+    /* Атомарно проверяем наличие свежего валидного 3D-фикса */
+    bool fix_ok = app_gnss_get_valid_pvt(&pvt, 5000);
 
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "build_date", BUILD_DATETIME);
@@ -453,7 +454,7 @@ static void reboot_task(void *pvParameters)
     uint32_t delay_ms = (uint32_t)(uintptr_t)pvParameters;
     if (delay_ms == 0) delay_ms = 1000;
     vTaskDelay(pdMS_TO_TICKS(delay_ms));
-    esp_restart();
+    app_system_safe_reboot();
 }
 
 // ====================================================================================
@@ -510,19 +511,35 @@ static esp_err_t log_get_handler(httpd_req_t *req)
 // ====================================================================================
 // Handler POST /api/update (Безопасное HTTP OTA обновление)
 // ====================================================================================
+static volatile bool s_ota_in_progress = false;
+
 static esp_err_t update_post_handler(httpd_req_t *req)
 {
     if (!is_authenticated(req)) {
         return send_401(req);
     }
 
-    ESP_LOGI(TAG, "Starting HTTP OTA Firmware Update...");
+    if (s_ota_in_progress) {
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_send(req, "OTA update already in progress", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+
+    if (req->content_len <= 0) {
+        app_ota_save_status(APP_OTA_SRC_WEB, false, false, false, "Пустой файл прошивки");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Empty image file");
+        return ESP_FAIL;
+    }
+
+    s_ota_in_progress = true;
+    ESP_LOGI(TAG, "Starting HTTP OTA Firmware Update (size=%d)...", req->content_len);
 
     const esp_partition_t *update_partition = esp_ota_get_next_update_partition(NULL);
     if (update_partition == NULL) {
         ESP_LOGE(TAG, "Failed to get OTA update partition");
         app_ota_save_status(APP_OTA_SRC_WEB, false, false, false, "Раздел OTA не найден");
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "No OTA partition found");
+        s_ota_in_progress = false;
         return ESP_FAIL;
     }
 
@@ -532,9 +549,25 @@ static esp_err_t update_post_handler(httpd_req_t *req)
 
     char buf[1024];
     int received = 0;
+    int timeout_retries = 0;
     size_t total_received = 0;
+    size_t expected_len = (size_t)req->content_len;
 
-    while ((received = httpd_req_recv(req, buf, sizeof(buf))) > 0) {
+    while (total_received < expected_len) {
+        size_t to_read = MIN(sizeof(buf), expected_len - total_received);
+        received = httpd_req_recv(req, buf, to_read);
+        if (received == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeout_retries <= 5) {
+                continue;
+            }
+            ESP_LOGE(TAG, "HTTP OTA receive timed out after retries");
+            break;
+        }
+        if (received <= 0) {
+            break;
+        }
+        timeout_retries = 0;
+
         if (first_chunk) {
             first_chunk = false;
             // Валидация заголовка образа (Magic Byte должен быть 0xE9 для ESP32 image)
@@ -543,38 +576,43 @@ static esp_err_t update_post_handler(httpd_req_t *req)
                 ESP_LOGE(TAG, "Invalid magic byte: 0x%02X (0xE9 expected)", magic);
                 app_ota_save_status(APP_OTA_SRC_WEB, false, false, false, "Неверный заголовок файла (0xE9)");
                 httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid image header (0xE9 required)");
+                s_ota_in_progress = false;
                 return ESP_FAIL;
             }
 
-            esp_err_t err = esp_ota_begin(update_partition, OTA_SIZE_UNKNOWN, &ota_handle);
+            esp_err_t err = esp_ota_begin(update_partition, expected_len, &ota_handle);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
                 app_ota_save_status(APP_OTA_SRC_WEB, false, false, false, "Ошибка esp_ota_begin");
                 httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_begin failed");
+                s_ota_in_progress = false;
                 return ESP_FAIL;
             }
             ota_started = true;
         }
 
-        esp_err_t err = esp_ota_write(ota_handle, buf, received);
+        esp_err_t err = esp_ota_write(ota_handle, buf, (size_t)received);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "esp_ota_write failed: %s", esp_err_to_name(err));
-            esp_ota_end(ota_handle);
+            esp_ota_abort(ota_handle);
             app_ota_save_status(APP_OTA_SRC_WEB, false, false, false, "Сбой записи в Flash");
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OTA write failed");
+            s_ota_in_progress = false;
             return ESP_FAIL;
         }
-        total_received += received;
+        total_received += (size_t)received;
     }
 
-    // Если прервалось до вычистки или возник сбой сокета
-    if (received < 0) {
-        ESP_LOGE(TAG, "HTTP receive error during OTA upload");
+    // Если прервалось до вычистки или получено меньше заявленного размера
+    if (received < 0 || total_received != expected_len) {
+        ESP_LOGE(TAG, "HTTP OTA interrupted: received=%d, total=%zu/%zu",
+                 received, total_received, expected_len);
         if (ota_started) {
-            esp_ota_end(ota_handle); // Не вызываем esp_ota_set_boot_partition!
+            esp_ota_abort(ota_handle);
         }
         app_ota_save_status(APP_OTA_SRC_WEB, false, false, false, "Обрыв сетевого соединения");
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Connection interrupted");
+        s_ota_in_progress = false;
         return ESP_FAIL;
     }
 
@@ -582,6 +620,7 @@ static esp_err_t update_post_handler(httpd_req_t *req)
         ESP_LOGE(TAG, "Empty file uploaded!");
         app_ota_save_status(APP_OTA_SRC_WEB, false, false, false, "Пустой файл прошивки");
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Empty image file");
+        s_ota_in_progress = false;
         return ESP_FAIL;
     }
 
@@ -591,6 +630,7 @@ static esp_err_t update_post_handler(httpd_req_t *req)
         ESP_LOGE(TAG, "esp_ota_end validation failed: %s", esp_err_to_name(err));
         app_ota_save_status(APP_OTA_SRC_WEB, false, false, false, "Ошибка валидации SHA-256");
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Firmware SHA-256 validation failed");
+        s_ota_in_progress = false;
         return ESP_FAIL;
     }
 
@@ -599,6 +639,7 @@ static esp_err_t update_post_handler(httpd_req_t *req)
         ESP_LOGE(TAG, "esp_ota_set_boot_partition failed: %s", esp_err_to_name(err));
         app_ota_save_status(APP_OTA_SRC_WEB, false, false, false, "Ошибка выбора загрузочного раздела");
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to set boot partition");
+        s_ota_in_progress = false;
         return ESP_FAIL;
     }
 
@@ -607,9 +648,10 @@ static esp_err_t update_post_handler(httpd_req_t *req)
 
     ESP_LOGI(TAG, "HTTP OTA Firmware update successful! Scheduling reboot...");
     httpd_resp_send(req, "OK", HTTPD_RESP_USE_STRLEN);
+    s_ota_in_progress = false;
 
-    /* O-3: используем единую задачу с задержкой 3 сек (передаётся параметром) */
-    xTaskCreate(reboot_task, "reboot_task", 2048, (void *)(uintptr_t)3000, 5, NULL);
+    /* Единая задача перезагрузки с задержкой 3 сек */
+    xTaskCreate(reboot_task, "reboot_task", 3072, (void *)(uintptr_t)3000, 5, NULL);
     return ESP_OK;
 }
 
@@ -860,7 +902,6 @@ esp_err_t app_webserver_start(void)
     httpd_register_uri_handler(s_server, &reboot_uri);
 
     ESP_LOGI(TAG, "Webserver successfully started!");
-    app_ota_mark_valid();
     return ESP_OK;
 }
 

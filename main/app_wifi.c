@@ -17,9 +17,9 @@ static const char *TAG = "WIFI_FSM";
 
 EventGroupHandle_t g_network_event_group;
 
-// Локальный флаг для обработчика событий
-static bool s_is_connected = false;
-static bool s_disconnect_expected = false;
+// Локальные флаги, разделяемые между event_handler и wifi_fsm_task
+static volatile bool s_is_connected = false;
+static volatile bool s_disconnect_expected = false;
 static esp_netif_t *s_netif_sta = NULL;
 
 static void event_handler(void *arg, esp_event_base_t event_base,
@@ -31,6 +31,7 @@ static void event_handler(void *arg, esp_event_base_t event_base,
         wifi_event_sta_disconnected_t *disc = (wifi_event_sta_disconnected_t *)event_data;
         s_is_connected = false;
         xEventGroupClearBits(g_network_event_group, BIT_WIFI_CONNECTED);
+        xEventGroupSetBits(g_network_event_group, BIT_WIFI_DISCONNECTED);
         if (!s_disconnect_expected) {
             ESP_LOGW(TAG, "WiFi disconnected, reason: %d", disc->reason);
         } else {
@@ -40,6 +41,7 @@ static void event_handler(void *arg, esp_event_base_t event_base,
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         ESP_LOGI(TAG, "Got IP address: " IPSTR, IP2STR(&event->ip_info.ip));
         s_is_connected = true;
+        xEventGroupClearBits(g_network_event_group, BIT_WIFI_DISCONNECTED);
         xEventGroupSetBits(g_network_event_group, BIT_WIFI_CONNECTED);
     }
 }
@@ -81,6 +83,10 @@ static void app_wifi_task(void *pvParameters)
             }
 
             if (!s_is_connected) {
+                if (retry_count > 0) {
+                    esp_wifi_disconnect();
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                }
                 esp_wifi_connect();
                 // Ждем либо получения IP (BIT_WIFI_CONNECTED), либо мы сами отвалимся и retry++
                 // Для этого ждем 15 секунд на попытку
@@ -118,9 +124,12 @@ static void app_wifi_task(void *pvParameters)
             }
         }
 
-        // Отключаемся если еще подключены или пытаемся
+        // Отключаемся и ждём фактического WIFI_EVENT_STA_DISCONNECTED перед разблокировкой сканера
         s_disconnect_expected = true;
+        xEventGroupClearBits(g_network_event_group, BIT_WIFI_DISCONNECTED);
         esp_wifi_disconnect();
+        xEventGroupWaitBits(g_network_event_group, BIT_WIFI_DISCONNECTED,
+                            pdFALSE, pdFALSE, pdMS_TO_TICKS(2000));
         xEventGroupClearBits(g_network_event_group, BIT_WIFI_CONNECTED);
         s_is_connected = false;
 
@@ -143,6 +152,7 @@ static void app_wifi_task(void *pvParameters)
 esp_err_t app_wifi_init(void)
 {
     g_network_event_group = xEventGroupCreate();
+    xEventGroupSetBits(g_network_event_group, BIT_WIFI_DISCONNECTED);
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());

@@ -22,12 +22,94 @@
 #include "app_webserver.h"
 #include <sys/stat.h>
 #include <unistd.h>
+#include <errno.h>
 
 static const char *TAG = "MAIN";
 
 #define SYSLOG_FILE_PATH "/sdcard/syslog.txt"
 #define SYSLOG_FILE_BAK  "/sdcard/syslog.bak.txt"
 #define SYSLOG_MAX_SIZE  (10 * 1024 * 1024)
+
+static volatile bool s_syslog_shutdown = false;
+static volatile bool s_reboot_prepared = false;
+
+static void flush_syslog_to_sd(char *temp_buf, size_t bytes, bool force_sync)
+{
+    if (bytes == 0 || g_sd_mutex == NULL || !app_sdcard_is_mounted()) {
+        return;
+    }
+
+    temp_buf[bytes] = '\0';
+
+    xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+    if (!app_sdcard_is_mounted()) {
+        xSemaphoreGive(g_sd_mutex);
+        return;
+    }
+
+    struct stat st;
+    if (stat(SYSLOG_FILE_PATH, &st) == 0 && st.st_size > SYSLOG_MAX_SIZE) {
+        if (app_sdcard_safe_rename(SYSLOG_FILE_PATH, SYSLOG_FILE_BAK) != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to rotate syslog file");
+        }
+    }
+
+    FILE *f = fopen(SYSLOG_FILE_PATH, "a");
+    if (f) {
+        size_t written = fwrite(temp_buf, 1, bytes, f);
+        if (written != bytes) {
+            ESP_LOGW(TAG, "syslog fwrite short write: %zu/%zu errno=%d", written, bytes, errno);
+        }
+        if (fflush(f) != 0) {
+            ESP_LOGW(TAG, "syslog fflush failed: errno=%d", errno);
+        }
+        if (force_sync) {
+            int fd = fileno(f);
+            if (fd >= 0 && fsync(fd) != 0) {
+                ESP_LOGW(TAG, "syslog fsync failed: errno=%d", errno);
+            }
+        }
+        if (fclose(f) != 0) {
+            ESP_LOGW(TAG, "syslog fclose failed: errno=%d", errno);
+        }
+    }
+    xSemaphoreGive(g_sd_mutex);
+}
+
+void app_system_prepare_reboot(void)
+{
+    if (s_reboot_prepared) {
+        return;
+    }
+    s_reboot_prepared = true;
+
+    ESP_LOGI(TAG, "Preparing system for safe reboot...");
+    s_syslog_shutdown = true;
+
+    app_gpx_shutdown();
+    app_wigle_shutdown();
+
+    /* Даём фоновым задачам время завершить текущие операции с SD */
+    vTaskDelay(pdMS_TO_TICKS(50));
+
+    if (g_sd_mutex != NULL && app_sdcard_is_mounted()) {
+        char *flush_buf = malloc(2048);
+        if (flush_buf != NULL) {
+            size_t bytes = app_log_buffer_read_for_sd(flush_buf, 2047);
+            if (bytes > 0) {
+                flush_syslog_to_sd(flush_buf, bytes, true);
+            }
+            free(flush_buf);
+        }
+        app_sdcard_unmount();
+    }
+}
+
+void app_system_safe_reboot(void)
+{
+    app_system_prepare_reboot();
+    esp_restart();
+}
 
 static void app_syslog_task(void *pvParameters)
 {
@@ -41,25 +123,13 @@ static void app_syslog_task(void *pvParameters)
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(5000));
 
+        if (s_syslog_shutdown || g_sd_mutex == NULL || !app_sdcard_is_mounted()) {
+            continue;
+        }
+
         size_t bytes = app_log_buffer_read_for_sd(temp_buf, 2047);
         if (bytes > 0) {
-            temp_buf[bytes] = '\0';
-
-            xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
-            struct stat st;
-            if (stat(SYSLOG_FILE_PATH, &st) == 0) {
-                if (st.st_size > SYSLOG_MAX_SIZE) {
-                    unlink(SYSLOG_FILE_BAK);
-                    rename(SYSLOG_FILE_PATH, SYSLOG_FILE_BAK);
-                }
-            }
-
-            FILE *f = fopen(SYSLOG_FILE_PATH, "a");
-            if (f) {
-                fwrite(temp_buf, 1, bytes, f);
-                fclose(f);
-            }
-            xSemaphoreGive(g_sd_mutex);
+            flush_syslog_to_sd(temp_buf, bytes, false);
         }
     }
 }
@@ -127,7 +197,7 @@ void app_main(void)
         ESP_LOGE(TAG, "FATAL: No valid configuration in NVS and failed to load config.json from SD card!");
         app_buzzer_play(APP_BUZZER_FATAL);
         vTaskDelay(pdMS_TO_TICKS(5000));
-        esp_restart();
+        app_system_safe_reboot();
         return;
     }
     g_system_checklist.nvs_config_ok = true;

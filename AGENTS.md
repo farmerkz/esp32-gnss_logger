@@ -46,7 +46,7 @@ esp32-gnss_logger/
 ├── AGENTS.md                       # This AI agent guide
 ├── README.md                       # User and architecture manual
 ├── CONFIG.md                       # config.json and NVS specification
-├── test_ubx_parser.c               # Host unit tests for UBX parser (12 test cases, GCC)
+├── test_ubx_parser.c               # Host unit tests for UBX parser (14 test cases, GCC)
 ├── main/                           # Main firmware component
 │   ├── main.c                      # app_main() entry point, subsystem initialization
 │   ├── app_config.h / .c           # /sdcard/config.json reader (cJSON) and NVS fallback
@@ -74,17 +74,22 @@ esp32-gnss_logger/
    - Arduino and PlatformIO frameworks are strictly forbidden. Use only native ESP-IDF drivers (`driver/uart.h`, `driver/sdspi_host.h`, `esp_wifi`, `cJSON`, `esp_ota_ops`, `nvs_flash`, `driver/ledc.h`).
 2. **Mandatory Cross-Module Impact Analysis**:
    - Before modifying any module, check impact on adjacent FreeRTOS tasks, header contracts, `g_network_event_group` event bits, and mutexes.
-3. **SD Card Thread Safety (`g_sd_mutex`) and `.wk` ➔ `.rd` Pipeline**:
-   - All VFS calls (`fopen`, `fwrite`, `fread`, `fclose`, `rename`, `unlink`, `opendir`, `stat`, `ftruncate`) must execute **strictly under `g_sd_mutex`**.
+3. **SD Card Thread Safety (`g_sd_mutex`), Safe Rename, and `.wk` ➔ `.rd` Pipeline**:
+   - All VFS calls (`fopen`, `fwrite`, `fread`, `fseek`, `ftell`, `ferror`, `fclose`, `rename`, `unlink`, `opendir`, `stat`, `ftruncate`) must execute **strictly under `g_sd_mutex`** and guard with `app_sdcard_is_mounted()`.
+   - Because FatFs `f_rename()` fails with `EEXIST` when the destination exists, use `app_sdcard_safe_rename()` (under `g_sd_mutex`) for moving files across `.wk`/`.rd`/`.sd`, syslog rotation, and atomic `config.json.tmp` commits.
    - Active writes go only to `/sdcard/gps.wk` and `/sdcard/wifi.wk`. Upon closing and rotation, files move to `/sdcard/gps.rd` and `/sdcard/wifi.rd`.
    - The FTP client (`app_ftp.c`) reads and uploads **exclusively from `.rd` directories**, preventing corruption of open files.
-4. **GPX Power-Loss Self-Recovery (`app_gpx_repair_and_close`)**:
-   - Each `<trkpt>` is flushed via `fflush()`. On close/rotation, scan backwards to the last complete `</trkpt>`, truncate via `ftruncate()` if interrupted, and cleanly close with `</trkseg></trk></gpx>`.
-5. **Deterministic GNSS Initialization (`app_gnss.c`)**:
-   - Auto-baud cycle `[115200, 9600, 38400, 57600, 19200]` detecting both binary `UBX-MON-VER` responses and NMEA (`$`) text sentences.
-   - Always send `UBX-CFG-PRT` (switch to `115200` baud and `outProtoMask = 0x0001` UBX-only), then `UBX-CFG-MSG` to enable `NAV-PVT` and `NAV-DOP`, followed by `ubx_parser_init()`.
+   - Any software reboot or OTA rollback must call `app_system_safe_reboot()` (or `app_system_prepare_reboot()` before rollback) to stop writers, flush/`fsync`/close active files, and unmount the SD card before resetting.
+4. **GPX & CSV Power-Loss Self-Recovery (`app_gpx_repair_and_close`, `app_wigle_repair_csv`)**:
+   - Each GPX `<trkpt>` is flushed via `fflush()` every 1 s and synced to physical media via `fsync()` every 30 points (plus header, rotation, and shutdown). Wigle CSV calls `fsync()` every 64 lines and sanitizes SSID values against CSV delimiters/control chars.
+   - Repair functions scan backwards in 1024-byte blocks (no byte-by-byte `fseek`/`fgetc`), call `ftruncate()` at most once after finding a valid boundary, delete GPX files with corrupted headers, and close with `fsync()`.
+5. **Deterministic GNSS Initialization & Atomic Fix Queries (`app_gnss.c`)**:
+   - Auto-baud cycle `[115200, 9600, 38400, 57600, 19200]` detecting binary `UBX` packets and valid NMEA talker sentences (`$GP`/`$GN`/`$GL`/`$GA`/`$BD` terminated with CR/LF).
+   - Always send `UBX-CFG-PRT` (switch to `115200` baud and `outProtoMask = 0x0001` UBX-only) and verify a UBX response, then `UBX-CFG-MSG` to enable `NAV-PVT` and `NAV-DOP`, `UBX-CFG-NAV5` (`applyMask = 0x0010` for `pDop`/`pAcc` without double `*10`), followed by `ubx_parser_init()`.
+   - Consumers must use `app_gnss_get_valid_pvt(&pvt, max_age_ms)` (single mutex lock + freshness check) and deduplicate GPX points by `iTOW`. System clock stores true UTC with POSIX `TZ` and resyncs hourly.
 6. **Network Synchronization (FSM)**:
    - `app_wigle` is the single source of truth for home Wi-Fi visibility.
+   - `app_wifi` keeps Wi-Fi connected while the target AP remains visible (regardless of `webserver_enable`), and waits for `BIT_WIFI_DISCONNECTED` before raising `BIT_WIFI_FAILED`.
    - `app_ftp` does not control the Wi-Fi driver directly; it synchronizes via `g_network_event_group`.
 7. **OTA Safety and Backward Compatibility**:
    - When changing `config.json` format, NVS keys, or SD card directory layout, verify that OTA updates over previous versions will not trigger a bootloop.
@@ -105,7 +110,7 @@ idf.py build
 After any code change, the agent **must** verify a clean `idf.py build`.
 
 ### 5.2. Host UBX Parser Unit Tests
-After any change in `components/ubx_parser/`, compile and run the host unit tests (12 test cases):
+After any change in `components/ubx_parser/`, compile and run the host unit tests (14 test cases):
 ```bash
 gcc -Icomponents/ubx_parser/include test_ubx_parser.c components/ubx_parser/ubx_parser.c -o test_ubx_parser && ./test_ubx_parser && rm -f test_ubx_parser
 ```

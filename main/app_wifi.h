@@ -17,9 +17,10 @@ extern "C" {
 
 extern EventGroupHandle_t g_network_event_group;
 
-#define BIT_WIFI_CONNECTED BIT0
-#define BIT_AP_AVAILABLE   BIT1
-#define BIT_WIFI_FAILED    BIT2
+#define BIT_WIFI_CONNECTED    BIT0
+#define BIT_AP_AVAILABLE      BIT1
+#define BIT_WIFI_FAILED       BIT2
+#define BIT_WIFI_DISCONNECTED BIT3
 
 /**
  * @brief Инициализация сетевого стека NVS, esp_netif, драйвера WiFi и запуск FSM задачи.

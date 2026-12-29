@@ -20,12 +20,17 @@ esp_err_t app_wigle_init(void);
 
 /**
  * @brief Проверяет и восстанавливает последнюю строку Wigle CSV файла.
- *        Выполняет обратный поиск по символу \n с проверкой формата (11 полей CSV).
+ *        Выполняет блочный обратный поиск по символу \n с проверкой формата (11 полей CSV).
  *        Должна вызываться под мьютексом g_sd_mutex.
  * @param filepath Полный путь к файлу CSV.
  * @return esp_err_t ESP_OK при успехе, ESP_FAIL при неустранимом повреждении.
  */
 esp_err_t app_wigle_repair_csv(const char *filepath);
+
+/**
+ * @brief Остановка записи Wigle CSV, синхронизация fsync и закрытие текущего файла.
+ */
+void app_wigle_shutdown(void);
 
 #ifdef __cplusplus
 }

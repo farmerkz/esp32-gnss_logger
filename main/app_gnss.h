@@ -30,9 +30,17 @@ esp_err_t app_gnss_init(void);
 /**
  * @brief Получение актуальных принятых данных PVT.
  * @param pvt Выходной указатель на структуру ubx_nav_pvt_t.
- * @return true если данные доступны и валидны.
+ * @return true если данные доступны.
  */
 bool app_gnss_get_latest_pvt(ubx_nav_pvt_t *pvt);
+
+/**
+ * @brief Атомарное получение свежего валидного 3D-фикса PVT (устраняет TOCTOU).
+ * @param pvt Выходной указатель на структуру ubx_nav_pvt_t.
+ * @param max_age_ms Максимально допустимый возраст последнего пакета в мс (0 — без проверки возраста).
+ * @return true если получен свежий валидный 3D-фикс (fixType == 3 && gnssFixOK == 1).
+ */
+bool app_gnss_get_valid_pvt(ubx_nav_pvt_t *pvt, uint32_t max_age_ms);
 
 /**
  * @brief Проверка валидности текущей 3D фиксации GNSS.

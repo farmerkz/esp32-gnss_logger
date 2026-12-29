@@ -2,23 +2,14 @@
  * @file app_ftp.c
  * @brief Легковесная реализация FTP клиента на чистых BSD сокетах с обработкой ошибок.
  *
- * Логика управления подключением к Wi-Fi (приоритеты):
- *
- *  ПРИОРИТЕТ 1 — Веб-сервер (webserver_enable=true + логин/пароль заданы):
- *    Подключение к AP поддерживается постоянно. При потере связи выполняются
- *    попытки переподключения с экспоненциальным backoff (1-3 попытки: 60 сек,
- *    далее: 300 сек). Wi-Fi НЕ отключается пока выполняются условия веб-сервера.
- *
- *  ПРИОРИТЕТ 2 — FTP отгрузка файлов (gps_send или wifi_send):
- *    Каждые 30 секунд проверяется наличие файлов в папках .rd.
- *    Если файлы есть:
- *      - Веб-сервер активен: используется уже установленное соединение Wi-Fi.
- *        Принудительное переподключение не выполняется — управляет логика прио. 1.
- *        Если AP недоступен (backoff) — FTP пропускается в этой итерации.
- *      - Веб-сервер выключен: выполняется разовое подключение к AP для FTP.
- *        После завершения отгрузки AP отключается.
- *
- *  Активный веб-сервер не блокирует и не мешает FTP отгрузке файлов.
+ * Логика управления подключением к Wi-Fi:
+ *  - Как только модуль сканирования app_wigle обнаруживает целевую AP, app_wifi
+ *    устанавливает и удерживает соединение, пока точка доступа остаётся в зоне
+ *    видимости (или до превышения числа неудачных попыток с переходом в BACKOFF).
+ *  - При активном веб-сервере (webserver_enable=true + логин/пароль заданы)
+ *    HTTP-сервер автоматически запускается на время активного Wi-Fi соединения.
+ *  - Каждые 30 секунд задача FTP проверяет наличие файлов в папках .rd и при
+ *    активном соединении Wi-Fi выполняет их отгрузку (веб-сервер не блокирует FTP).
  *
  * Совместимость: ProFTPD (поддерживает многострочные ответы 220-, PASV, RNFR/RNTO).
  */
@@ -31,6 +22,8 @@
 #include <errno.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
+#include <netdb.h>
+#include <stdlib.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
@@ -61,75 +54,106 @@ static const char *TAG = "FTP";
  * @param buf_len Размер буфера.
  * @return Числовой код FTP-ответа (например 220, 331, 230) или -1 при ошибке.
  */
+/* Контекст передачи файла, выделяемый в heap для разгрузки стека ftp_task */
+typedef struct {
+    char buf[1024];
+    char cmd[1024];
+    char file_buf[2048];
+    char name_without_ext[300];
+    char partial_name[512];
+    char final_name[512];
+} ftp_transfer_ctx_t;
+
+/**
+ * @brief Надёжная отправка всех байт буфера в сокет (обработка частичных write).
+ */
+static bool send_all(int sock, const void *data, size_t len)
+{
+    const uint8_t *ptr = (const uint8_t *)data;
+    size_t sent = 0;
+
+    while (sent < len) {
+        ssize_t n = write(sock, ptr + sent, len - sent);
+        if (n <= 0) {
+            ESP_LOGE(TAG, "send_all write error: n=%d errno=%d", (int)n, errno);
+            return false;
+        }
+        sent += (size_t)n;
+    }
+    return true;
+}
+
 static int ftp_read_response(int sock, char *buf, size_t buf_len)
 {
     memset(buf, 0, buf_len);
     size_t total = 0;
-    int    code  = -1;
+    int    multiline_code = -1;
+    size_t scan_offset = 0;
 
-    while (total < buf_len - 1) {
+    while (true) {
+        if (total >= buf_len - 1) {
+            /* Буфер заполнен при очень длинном баннере — сохраняем хвост незавершённой строки */
+            char *last_nl = NULL;
+            for (size_t i = total; i > 0; i--) {
+                if (buf[i - 1] == '\n') {
+                    last_nl = buf + i - 1;
+                    break;
+                }
+            }
+            if (last_nl != NULL) {
+                size_t rem = (buf + total) - (last_nl + 1);
+                memmove(buf, last_nl + 1, rem);
+                total = rem;
+            } else {
+                total = 0;
+            }
+            scan_offset = 0;
+            buf[total] = '\0';
+        }
+
         int n = read(sock, buf + total, buf_len - 1 - total);
         if (n <= 0) {
-            /* Таймаут или разрыв соединения */
             ESP_LOGE(TAG, "ftp_read_response: read error n=%d errno=%d", n, errno);
             return -1;
         }
-        total += n;
+        total += (size_t)n;
         buf[total] = '\0';
 
-        /*
-         * Анализируем накопленный буфер построчно.
-         * Ищем финальную строку ответа вида "NNN " (код + пробел).
-         * Промежуточные строки имеют вид "NNN-" (код + дефис) — пропускаем.
-         */
-        char *line = buf;
-        int   last_code = -1;
-        bool  found_final = false;
-
+        /* Анализируем завершённые строки по RFC 959:
+         *  - "NNN-..." открывает многострочный ответ
+         *  - "NNN ..." завершает ответ (код должен совпадать со стартовым) */
+        char *line = buf + scan_offset;
         while (line < buf + total) {
-            /* Ищем конец текущей строки */
             char *eol = memchr(line, '\n', (buf + total) - line);
             if (!eol) {
-                /* Строка ещё не полная — ждём следующего read */
                 break;
             }
 
-            /* Парсим трёхзначный код ответа */
-            if ((eol - line) >= 4) {
-                char code_str[4] = { line[0], line[1], line[2], '\0' };
-                int parsed = atoi(code_str);
-                if (parsed >= 100 && parsed <= 999) {
-                    last_code = parsed;
-                    /* Финальная строка: "NNN " (пробел на 4-й позиции) */
-                    if (line[3] == ' ') {
-                        found_final = true;
+            if ((eol - line) >= 4 &&
+                line[0] >= '0' && line[0] <= '9' &&
+                line[1] >= '0' && line[1] <= '9' &&
+                line[2] >= '0' && line[2] <= '9') {
+                int parsed = (line[0] - '0') * 100 + (line[1] - '0') * 10 + (line[2] - '0');
+                if (line[3] == '-' && multiline_code < 0) {
+                    multiline_code = parsed;
+                } else if (line[3] == ' ') {
+                    if (multiline_code < 0 || parsed == multiline_code) {
+                        return parsed;
                     }
                 }
             }
             line = eol + 1;
         }
-
-        if (found_final) {
-            code = last_code;
-            break;
-        }
+        scan_offset = (size_t)(line - buf);
     }
-
-    return code;
 }
 
 /**
  * @brief Отправка FTP-команды и чтение ответа сервера.
- * @param sock    Дескриптор управляющего сокета.
- * @param cmd     Строка команды (включая \r\n).
- * @param buf     Буфер для ответа.
- * @param buf_len Размер буфера.
- * @return Числовой код FTP-ответа или -1 при ошибке I/O.
  */
 static int send_cmd(int sock, const char *cmd, char *buf, size_t buf_len)
 {
-    if (write(sock, cmd, strlen(cmd)) < 0) {
-        ESP_LOGE(TAG, "send_cmd write error: errno=%d", errno);
+    if (!send_all(sock, cmd, strlen(cmd))) {
         return -1;
     }
     return ftp_read_response(sock, buf, buf_len);
@@ -177,19 +201,46 @@ static bool parse_pasv_response(const char *resp, char *ip_out, int *port_out)
  */
 static bool app_ftp_send_file(const char *local_path, const char *remote_filename)
 {
-    /* Буфер для FTP-ответов: 1024 байт достаточно для всех ответов ProFTPD,
-     * включая многострочное приветствие 220-. */
-    char buf[1024];
-    char cmd[1024];
-    int  code;
+    if (g_sd_mutex == NULL || !app_sdcard_is_mounted()) {
+        return false;
+    }
+
+    ftp_transfer_ctx_t *ctx = (ftp_transfer_ctx_t *)malloc(sizeof(ftp_transfer_ctx_t));
+    if (ctx == NULL) {
+        ESP_LOGE(TAG, "Failed to allocate FTP transfer context");
+        return false;
+    }
+
+    int ctrl_sock = -1;
+    int data_sock = -1;
+    FILE *f = NULL;
+    bool send_ok = false;
+    int code = -1;
 
     /* ----------------------------------------------------------------
-     * Шаг 1: Создаём и подключаем управляющий сокет
+     * Шаг 1: Резолвинг хоста (IP или DNS) и подключение управляющего сокета
      * ---------------------------------------------------------------- */
-    int ctrl_sock = socket(AF_INET, SOCK_STREAM, 0);
+    char port_str[12];
+    snprintf(port_str, sizeof(port_str), "%u", (unsigned)g_app_config.ftp_port);
+
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    int gai_err = getaddrinfo(g_app_config.ftp_address, port_str, &hints, &res);
+    if (gai_err != 0 || res == NULL) {
+        ESP_LOGE(TAG, "getaddrinfo('%s':%s) failed: err=%d",
+                 g_app_config.ftp_address, port_str, gai_err);
+        goto cleanup;
+    }
+
+    ctrl_sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (ctrl_sock < 0) {
         ESP_LOGE(TAG, "socket() failed: errno=%d", errno);
-        return false;
+        freeaddrinfo(res);
+        goto cleanup;
     }
 
     /* Таймаут 10 сек — достаточно для медленных сетей */
@@ -197,56 +248,47 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
     setsockopt(ctrl_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(ctrl_sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-    struct sockaddr_in server_addr;
-    memset(&server_addr, 0, sizeof(server_addr));
-    server_addr.sin_family = AF_INET;
-    server_addr.sin_port   = htons(g_app_config.ftp_port);
-    inet_pton(AF_INET, g_app_config.ftp_address, &server_addr.sin_addr);
-
-    if (connect(ctrl_sock, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
+    if (connect(ctrl_sock, res->ai_addr, res->ai_addrlen) < 0) {
         ESP_LOGE(TAG, "connect() to %s:%d failed: errno=%d",
                  g_app_config.ftp_address, g_app_config.ftp_port, errno);
-        close(ctrl_sock);
-        return false;
+        freeaddrinfo(res);
+        goto cleanup;
     }
+    freeaddrinfo(res);
 
     /* ----------------------------------------------------------------
      * Шаг 2: Читаем приветствие сервера (220 / 220-)
-     * ProFTPD отправляет многострочный баннер, завершающийся "220 ready"
      * ---------------------------------------------------------------- */
-    code = ftp_read_response(ctrl_sock, buf, sizeof(buf));
+    code = ftp_read_response(ctrl_sock, ctx->buf, sizeof(ctx->buf));
     if (code != 220) {
-        ESP_LOGE(TAG, "FTP greeting failed, code=%d, resp='%.120s'", code, buf);
-        close(ctrl_sock);
-        return false;
+        ESP_LOGE(TAG, "FTP greeting failed, code=%d, resp='%.120s'", code, ctx->buf);
+        goto cleanup;
     }
-    ESP_LOGD(TAG, "FTP server greeting: %.80s", buf);
+    ESP_LOGD(TAG, "FTP server greeting: %.80s", ctx->buf);
 
     /* ----------------------------------------------------------------
      * Шаг 3: Аутентификация USER / PASS
      * ---------------------------------------------------------------- */
-    snprintf(cmd, sizeof(cmd), "USER %s\r\n", g_app_config.ftp_user);
-    code = send_cmd(ctrl_sock, cmd, buf, sizeof(buf));
+    snprintf(ctx->cmd, sizeof(ctx->cmd), "USER %s\r\n", g_app_config.ftp_user);
+    code = send_cmd(ctrl_sock, ctx->cmd, ctx->buf, sizeof(ctx->buf));
     if (code != 331) {
         ESP_LOGE(TAG, "USER '%s' rejected, code=%d, resp='%.80s'",
-                 g_app_config.ftp_user, code, buf);
-        close(ctrl_sock);
-        return false;
+                 g_app_config.ftp_user, code, ctx->buf);
+        goto cleanup;
     }
 
-    snprintf(cmd, sizeof(cmd), "PASS %s\r\n", g_app_config.ftp_passwd);
-    code = send_cmd(ctrl_sock, cmd, buf, sizeof(buf));
+    snprintf(ctx->cmd, sizeof(ctx->cmd), "PASS %s\r\n", g_app_config.ftp_passwd);
+    code = send_cmd(ctrl_sock, ctx->cmd, ctx->buf, sizeof(ctx->buf));
     if (code != 230) {
         ESP_LOGE(TAG, "PASS rejected (wrong credentials?), code=%d, resp='%.80s'",
-                 code, buf);
-        close(ctrl_sock);
-        return false;
+                 code, ctx->buf);
+        goto cleanup;
     }
 
     /* ----------------------------------------------------------------
      * Шаг 4: Бинарный режим TYPE I
      * ---------------------------------------------------------------- */
-    code = send_cmd(ctrl_sock, "TYPE I\r\n", buf, sizeof(buf));
+    code = send_cmd(ctrl_sock, "TYPE I\r\n", ctx->buf, sizeof(ctx->buf));
     if (code != 200) {
         ESP_LOGW(TAG, "TYPE I: unexpected code=%d (продолжаем)", code);
     }
@@ -254,27 +296,24 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
     /* ----------------------------------------------------------------
      * Шаг 5: Пассивный режим PASV → подключение к сокету данных
      * ---------------------------------------------------------------- */
-    code = send_cmd(ctrl_sock, "PASV\r\n", buf, sizeof(buf));
+    code = send_cmd(ctrl_sock, "PASV\r\n", ctx->buf, sizeof(ctx->buf));
     if (code != 227) {
-        ESP_LOGE(TAG, "PASV failed, code=%d, resp='%.80s'", code, buf);
-        close(ctrl_sock);
-        return false;
+        ESP_LOGE(TAG, "PASV failed, code=%d, resp='%.80s'", code, ctx->buf);
+        goto cleanup;
     }
 
     char data_ip[16];
     int  data_port = 0;
-    if (!parse_pasv_response(buf, data_ip, &data_port)) {
-        ESP_LOGE(TAG, "PASV parse failed, resp='%.80s'", buf);
-        close(ctrl_sock);
-        return false;
+    if (!parse_pasv_response(ctx->buf, data_ip, &data_port)) {
+        ESP_LOGE(TAG, "PASV parse failed, resp='%.80s'", ctx->buf);
+        goto cleanup;
     }
     ESP_LOGD(TAG, "PASV data channel: %s:%d", data_ip, data_port);
 
-    int data_sock = socket(AF_INET, SOCK_STREAM, 0);
+    data_sock = socket(AF_INET, SOCK_STREAM, 0);
     if (data_sock < 0) {
         ESP_LOGE(TAG, "data socket() failed: errno=%d", errno);
-        close(ctrl_sock);
-        return false;
+        goto cleanup;
     }
     setsockopt(data_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(data_sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -283,140 +322,132 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
     memset(&data_addr, 0, sizeof(data_addr));
     data_addr.sin_family = AF_INET;
     data_addr.sin_port   = htons(data_port);
-    inet_pton(AF_INET, data_ip, &data_addr.sin_addr);
+    if (inet_pton(AF_INET, data_ip, &data_addr.sin_addr) != 1) {
+        ESP_LOGE(TAG, "Invalid PASV IP address: '%s'", data_ip);
+        goto cleanup;
+    }
 
     if (connect(data_sock, (struct sockaddr *)&data_addr, sizeof(data_addr)) < 0) {
         ESP_LOGE(TAG, "data connect() to %s:%d failed: errno=%d",
                  data_ip, data_port, errno);
-        close(data_sock);
-        close(ctrl_sock);
-        return false;
+        goto cleanup;
     }
 
     /* ----------------------------------------------------------------
-     * Шаг 6: STOR — команда загрузки во временный .partial файл
-     * По протоколу FTP необходимо дождаться ответа 125 или 150 прежде
-     * чем начать передачу данных.
+     * Шаг 6: STOR — загрузка во временный .partial файл
      * ---------------------------------------------------------------- */
     const char *ext = strrchr(remote_filename, '.');
-    char name_without_ext[300] = {0};
-    if (ext) {
-        size_t name_len = ext - remote_filename;
-        strncpy(name_without_ext, remote_filename, name_len);
+    ctx->name_without_ext[0] = '\0';
+    if (ext != NULL) {
+        size_t name_len = (size_t)(ext - remote_filename);
+        if (name_len >= sizeof(ctx->name_without_ext)) {
+            name_len = sizeof(ctx->name_without_ext) - 1;
+        }
+        memcpy(ctx->name_without_ext, remote_filename, name_len);
+        ctx->name_without_ext[name_len] = '\0';
     } else {
-        strcpy(name_without_ext, remote_filename);
+        strncpy(ctx->name_without_ext, remote_filename, sizeof(ctx->name_without_ext) - 1);
+        ctx->name_without_ext[sizeof(ctx->name_without_ext) - 1] = '\0';
         ext = "";
     }
 
-    char partial_name[512];
-    snprintf(partial_name, sizeof(partial_name), "%s-%s%s.partial",
-             name_without_ext, g_app_config.module_id, ext);
+    snprintf(ctx->partial_name, sizeof(ctx->partial_name), "%s-%s%s.partial",
+             ctx->name_without_ext, g_app_config.module_id, ext);
 
-    snprintf(cmd, sizeof(cmd), "STOR %s\r\n", partial_name);
-    code = send_cmd(ctrl_sock, cmd, buf, sizeof(buf));
+    snprintf(ctx->cmd, sizeof(ctx->cmd), "STOR %s\r\n", ctx->partial_name);
+    code = send_cmd(ctrl_sock, ctx->cmd, ctx->buf, sizeof(ctx->buf));
     if (code != 125 && code != 150) {
         ESP_LOGE(TAG, "STOR '%s' rejected, code=%d, resp='%.80s'",
-                 partial_name, code, buf);
-        close(data_sock);
-        close(ctrl_sock);
-        return false;
+                 ctx->partial_name, code, ctx->buf);
+        goto cleanup;
     }
-    ESP_LOGD(TAG, "STOR '%s' accepted (code=%d), sending data...", partial_name, code);
+    ESP_LOGD(TAG, "STOR '%s' accepted (code=%d), sending data...", ctx->partial_name, code);
 
     /* ----------------------------------------------------------------
-     * Шаг 7: Открываем файл под мьютексом и передаём данные
-     * В соответствии с 3.5, fopen, fread и fclose выполняются под мьютексом.
+     * Шаг 7: Открытие файла и чтение чанками строго под g_sd_mutex
      * ---------------------------------------------------------------- */
     xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
-    FILE *f = fopen(local_path, "rb");
+    if (app_sdcard_is_mounted()) {
+        f = fopen(local_path, "rb");
+    }
     xSemaphoreGive(g_sd_mutex);
 
     if (f == NULL) {
         ESP_LOGE(TAG, "fopen('%s') failed: errno=%d", local_path, errno);
-        close(data_sock);
-        close(ctrl_sock);
-        return false;
+        goto cleanup;
     }
 
     ESP_LOGI(TAG, "FTP: Opened file '%s' for uploading", local_path);
+    send_ok = true;
 
-    char *file_buf = malloc(2048); /* Буфер чтения выделяем в куче для экономии стека */
-    if (!file_buf) {
-        ESP_LOGE(TAG, "malloc failed for file_buf");
-        fclose(f);
-        close(data_sock);
-        close(ctrl_sock);
-        return false;
-    }
-
-    size_t r        = 0;
-    bool   send_ok  = true;
-
-    /* M-1: файл из .rd читается исключительно FTP задачей —
-     * захват g_sd_mutex на каждый fread избыточен и блокирует GPX/syslog.
-     * Мьютекс захватывается только при fclose. */
     while (true) {
-        r = fread(file_buf, 1, 2048, f);
+        size_t r = 0;
+        bool read_err = false;
+
+        xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+        r = fread(ctx->file_buf, 1, sizeof(ctx->file_buf), f);
+        if (r == 0) {
+            read_err = (ferror(f) != 0);
+        }
+        xSemaphoreGive(g_sd_mutex);
 
         if (r == 0) {
+            if (read_err) {
+                ESP_LOGE(TAG, "fread error on '%s'", local_path);
+                send_ok = false;
+            }
             break;
         }
 
-        ssize_t written = write(data_sock, file_buf, r);
-        if (written != (ssize_t)r) {
-            ESP_LOGE(TAG, "data write error: written=%d expected=%d errno=%d",
-                     (int)written, (int)r, errno);
+        if (!send_all(data_sock, ctx->file_buf, r)) {
             send_ok = false;
             break;
         }
     }
 
     xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
-    if (ferror(f)) {
-        ESP_LOGE(TAG, "fread error on '%s'", local_path);
+    if (ferror(f) != 0) {
         send_ok = false;
     }
     fclose(f);
+    f = NULL;
     xSemaphoreGive(g_sd_mutex);
-    free(file_buf);
 
     ESP_LOGI(TAG, "FTP: Finished sending data for '%s', closed file", local_path);
 
-    close(data_sock); /* Закрытие сокета данных сигнализирует серверу об окончании */
+    close(data_sock);
+    data_sock = -1;
 
     /* ----------------------------------------------------------------
-     * Шаг 8: Ожидаем ответ 226 Transfer complete
+     * Шаг 8: Ожидаем ответ 226 (или 250) Transfer complete
      * ---------------------------------------------------------------- */
-    code = ftp_read_response(ctrl_sock, buf, sizeof(buf));
-    if (code != 226) {
-        ESP_LOGW(TAG, "After data transfer: expected 226, got code=%d, resp='%.80s'",
-                 code, buf);
-        /* Не считаем фатальной ошибкой — данные могли дойти корректно */
+    code = ftp_read_response(ctrl_sock, ctx->buf, sizeof(ctx->buf));
+    if (code != 226 && code != 250) {
+        ESP_LOGE(TAG, "After data transfer: expected 226/250, got code=%d, resp='%.80s'",
+                 code, ctx->buf);
+        send_ok = false;
     }
 
     /* ----------------------------------------------------------------
      * Шаг 9: Переименовываем .partial → финальное имя
-     * RNFR / RNTO поддерживаются ProFTPD (и большинством FTP серверов).
      * ---------------------------------------------------------------- */
     if (send_ok) {
-        char final_name[512];
-        snprintf(final_name, sizeof(final_name), "%s-%s%s",
-                 name_without_ext, g_app_config.module_id, ext);
+        snprintf(ctx->final_name, sizeof(ctx->final_name), "%s-%s%s",
+                 ctx->name_without_ext, g_app_config.module_id, ext);
 
-        snprintf(cmd, sizeof(cmd), "RNFR %s\r\n", partial_name);
-        code = send_cmd(ctrl_sock, cmd, buf, sizeof(buf));
+        snprintf(ctx->cmd, sizeof(ctx->cmd), "RNFR %s\r\n", ctx->partial_name);
+        code = send_cmd(ctrl_sock, ctx->cmd, ctx->buf, sizeof(ctx->buf));
         if (code != 350) {
-            ESP_LOGW(TAG, "RNFR '%s' failed, code=%d (файл может остаться как .partial)",
-                     partial_name, code);
-            send_ok = false; /* Помечаем как неудачу — файл не переименован */
+            ESP_LOGW(TAG, "RNFR '%s' failed, code=%d", ctx->partial_name, code);
+            send_ok = false;
         } else {
-            snprintf(cmd, sizeof(cmd), "RNTO %s\r\n", final_name);
-            code = send_cmd(ctrl_sock, cmd, buf, sizeof(buf));
+            snprintf(ctx->cmd, sizeof(ctx->cmd), "RNTO %s\r\n", ctx->final_name);
+            code = send_cmd(ctrl_sock, ctx->cmd, ctx->buf, sizeof(ctx->buf));
             if (code != 250) {
-                ESP_LOGW(TAG, "RNTO '%s' failed, code=%d", final_name, code);
+                ESP_LOGW(TAG, "RNTO '%s' failed, code=%d", ctx->final_name, code);
                 send_ok = false;
             } else {
-                ESP_LOGI(TAG, "Remote rename: '%s' -> '%s'", partial_name, final_name);
+                ESP_LOGI(TAG, "Remote rename: '%s' -> '%s'", ctx->partial_name, ctx->final_name);
             }
         }
     }
@@ -424,9 +455,21 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
     /* ----------------------------------------------------------------
      * Шаг 10: Завершение сессии
      * ---------------------------------------------------------------- */
-    send_cmd(ctrl_sock, "QUIT\r\n", buf, sizeof(buf));
-    close(ctrl_sock);
+    send_cmd(ctrl_sock, "QUIT\r\n", ctx->buf, sizeof(ctx->buf));
 
+cleanup:
+    if (f != NULL) {
+        xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+        fclose(f);
+        xSemaphoreGive(g_sd_mutex);
+    }
+    if (data_sock >= 0) {
+        close(data_sock);
+    }
+    if (ctrl_sock >= 0) {
+        close(ctrl_sock);
+    }
+    free(ctx);
     return send_ok;
 }
 
@@ -442,18 +485,24 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
  */
 static bool has_files_in_dir(const char *dir_path)
 {
+    if (g_sd_mutex == NULL || !app_sdcard_is_mounted()) {
+        return false;
+    }
+
     bool found = false;
     xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
-    DIR *dir = opendir(dir_path);
-    if (dir) {
-        struct dirent *entry;
-        while ((entry = readdir(dir)) != NULL) {
-            if (entry->d_type == DT_REG) {
-                found = true;
-                break;
+    if (app_sdcard_is_mounted()) {
+        DIR *dir = opendir(dir_path);
+        if (dir) {
+            struct dirent *entry;
+            while ((entry = readdir(dir)) != NULL) {
+                if (entry->d_type == DT_REG) {
+                    found = true;
+                    break;
+                }
             }
+            closedir(dir);
         }
-        closedir(dir);
     }
     xSemaphoreGive(g_sd_mutex);
     return found;
@@ -492,6 +541,10 @@ static bool has_files_for_upload(void)
  */
 static bool app_ftp_upload_dir(const char *src_dir, const char *dst_dir)
 {
+    if (g_sd_mutex == NULL || !app_sdcard_is_mounted()) {
+        return false;
+    }
+
     bool any_uploaded = false;
     char filename[256];
     char src_path[512];
@@ -501,18 +554,20 @@ static bool app_ftp_upload_dir(const char *src_dir, const char *dst_dir)
         /* Шаг 1: под мьютексом находим имя следующего файла для отправки */
         bool found = false;
         xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
-        DIR *dir = opendir(src_dir);
-        if (dir) {
-            struct dirent *entry;
-            while ((entry = readdir(dir)) != NULL) {
-                if (entry->d_type == DT_REG) {
-                    strncpy(filename, entry->d_name, sizeof(filename) - 1);
-                    filename[sizeof(filename) - 1] = '\0';
-                    found = true;
-                    break;
+        if (app_sdcard_is_mounted()) {
+            DIR *dir = opendir(src_dir);
+            if (dir) {
+                struct dirent *entry;
+                while ((entry = readdir(dir)) != NULL) {
+                    if (entry->d_type == DT_REG) {
+                        strncpy(filename, entry->d_name, sizeof(filename) - 1);
+                        filename[sizeof(filename) - 1] = '\0';
+                        found = true;
+                        break;
+                    }
                 }
+                closedir(dir);
             }
-            closedir(dir);
         }
         xSemaphoreGive(g_sd_mutex);
 
@@ -533,17 +588,23 @@ static bool app_ftp_upload_dir(const char *src_dir, const char *dst_dir)
         }
         snprintf(remote_path, sizeof(remote_path), "%s%s", remote_dir, filename);
 
-        /* Шаг 2: отправка по FTP (без мьютекса — долгая сетевая операция) */
+        /* Шаг 2: отправка по FTP (без удержания мьютекса на сетевых операциях) */
         if (app_ftp_send_file(src_path, remote_path)) {
-            /* Шаг 3: под мьютексом перемещаем файл в папку .sd */
+            /* Шаг 3: под мьютексом безопасно перемещаем файл в папку .sd (с unlink в FatFs) */
+            esp_err_t ren_err = ESP_FAIL;
             xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
-            rename(src_path, dst_path);
+            if (app_sdcard_is_mounted()) {
+                ren_err = app_sdcard_safe_rename(src_path, dst_path);
+            }
             xSemaphoreGive(g_sd_mutex);
+
+            if (ren_err != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to move uploaded file '%s' -> '%s'", src_path, dst_path);
+                break;
+            }
             ESP_LOGI(TAG, "Uploaded & moved: %s", filename);
             any_uploaded = true;
         } else {
-            /* Ошибка отправки: прерываем цикл.
-             * Детальная причина уже залогирована в app_ftp_send_file(). */
             ESP_LOGW(TAG, "FTP send failed for: %s. Aborting upload session.", filename);
             break;
         }

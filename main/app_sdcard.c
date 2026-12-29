@@ -6,9 +6,12 @@
 #include "app_sdcard.h"
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <sys/unistd.h>
 #include <dirent.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_vfs_fat.h"
 #include "driver/sdspi_host.h"
 #include "driver/spi_common.h"
@@ -30,6 +33,64 @@ SemaphoreHandle_t g_sd_mutex = NULL;
 #define PIN_NUM_CS   5
 
 static sdmmc_card_t *s_card = NULL;
+static volatile bool s_sd_mounted = false;
+
+bool app_sdcard_is_mounted(void)
+{
+    return s_sd_mounted;
+}
+
+esp_err_t app_sdcard_safe_rename(const char *src, const char *dst)
+{
+    if (src == NULL || dst == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* В FatFs f_rename() не перезаписывает существующий файл и возвращает EEXIST */
+    if (unlink(dst) != 0 && errno != ENOENT) {
+        ESP_LOGW(TAG, "unlink('%s') before rename failed: errno=%d", dst, errno);
+    }
+
+    if (rename(src, dst) != 0) {
+        ESP_LOGE(TAG, "rename('%s' -> '%s') failed: errno=%d", src, dst, errno);
+        return ESP_FAIL;
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t app_sdcard_unmount(void)
+{
+    if (!s_sd_mounted) {
+        return ESP_OK;
+    }
+
+    if (g_sd_mutex != NULL) {
+        xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+    }
+
+    s_sd_mounted = false;
+    esp_err_t ret = ESP_OK;
+    if (s_card != NULL) {
+        ret = esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, s_card);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "esp_vfs_fat_sdcard_unmount failed: %s", esp_err_to_name(ret));
+        }
+        s_card = NULL;
+    }
+
+    esp_err_t bus_ret = spi_bus_free(SPI2_HOST);
+    if (bus_ret != ESP_OK) {
+        ESP_LOGW(TAG, "spi_bus_free failed: %s", esp_err_to_name(bus_ret));
+    }
+
+    if (g_sd_mutex != NULL) {
+        xSemaphoreGive(g_sd_mutex);
+    }
+
+    ESP_LOGI(TAG, "SD card unmounted safely.");
+    return ret;
+}
 
 esp_err_t app_sdcard_ensure_dir(const char *path)
 {
@@ -73,8 +134,6 @@ esp_err_t app_sdcard_init(void)
 
     // Подтяжка MISO к питанию обязательна в SPI-режиме SD-карты:
     // без pull-up линия MISO флоатит при ответе карты — возникает ESP_ERR_TIMEOUT
-    gpio_set_pull_mode(PIN_NUM_MISO, GPIO_PULLUP_ONLY);
-
     sdspi_device_config_t slot_config = SDSPI_DEVICE_CONFIG_DEFAULT();
     slot_config.gpio_cs = PIN_NUM_CS;
     slot_config.host_id = SPI2_HOST;
@@ -94,18 +153,38 @@ esp_err_t app_sdcard_init(void)
         return ret;
     }
 
+    // Включаем внутренний pull-up на MISO после инициализации SPI-шины
+    gpio_set_pull_mode(PIN_NUM_MISO, GPIO_PULLUP_ONLY);
+
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
     host.slot = SPI2_HOST;
     // Снижаем частоту SPI: 20 МГц по умолчанию вызывает таймаут на ACMD51 (SCR).
     // 4 МГц — надёжное значение для большинства карт и схем с SPI
     host.max_freq_khz = 4000;
 
-    ret = esp_vfs_fat_sdspi_mount(SD_MOUNT_POINT, &host, &slot_config, &mount_config, &s_card);
+    // Несколько попыток монтирования на случай медленной стабилизации питания SD-карты
+    const int max_attempts = 3;
+    for (int attempt = 1; attempt <= max_attempts; attempt++) {
+        ret = esp_vfs_fat_sdspi_mount(SD_MOUNT_POINT, &host, &slot_config, &mount_config, &s_card);
+        if (ret == ESP_OK) {
+            break;
+        }
+        ESP_LOGW(TAG, "SD mount attempt %d/%d failed: %s",
+                 attempt, max_attempts, esp_err_to_name(ret));
+        if (attempt < max_attempts) {
+            vTaskDelay(pdMS_TO_TICKS(250));
+        }
+    }
+
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to mount SD filesystem: %s", esp_err_to_name(ret));
+        ESP_LOGE(TAG, "Failed to mount SD filesystem after %d attempts: %s",
+                 max_attempts, esp_err_to_name(ret));
+        spi_bus_free(SPI2_HOST);
+        s_sd_mounted = false;
         return ret;
     }
 
+    s_sd_mounted = true;
     ESP_LOGI(TAG, "SD Card mounted successfully!");
     sdmmc_card_print_info(stdout, s_card);
 
@@ -120,70 +199,95 @@ esp_err_t app_sdcard_init(void)
     return ESP_OK;
 }
 
-void app_sdcard_cleanup_work_dirs(void)
+static void cleanup_work_dir(const char *wk_dir, const char *rd_dir, bool is_gpx)
 {
-    DIR *dir;
-    struct dirent *entry;
+    char filename[256];
     char src_path[512];
     char dst_path[512];
+    int processed = 0;
+    const int max_files_per_boot = 512;
+    const char *kind = is_gpx ? "GPS" : "WiFi";
 
-    xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+    /* Паттерн "найти 1 файл -> closedir -> обработать -> повторить":
+     * исключает сбой итератора readdir() в FatFs LFN при unlink/rename. */
+    while (processed < max_files_per_boot) {
+        bool found = false;
 
-    // 1. Очистка каталога GPS
-    dir = opendir(DIR_GPS_WK);
-    if (dir) {
-        while ((entry = readdir(dir)) != NULL) {
-            if (entry->d_type == DT_REG) {
-                snprintf(src_path, sizeof(src_path), "%s/%s", DIR_GPS_WK, entry->d_name);
-                struct stat st;
-                /* P-4: используем конфигурируемый порог вместо константы 500 */
-                uint32_t min_size = g_app_config.min_track_size;
-                if (min_size == 0) min_size = 1000;
-                if (stat(src_path, &st) == 0 && (uint32_t)st.st_size < min_size) {
-                    /* Удаляем мелкий битый файл (слишком мало точек) */
-                    unlink(src_path);
-                    ESP_LOGI(TAG, "Deleted small GPS file (%ld bytes < %lu): %s",
-                             (long)st.st_size, (unsigned long)min_size, entry->d_name);
-                } else {
-                    /* Закрываем трек валидно перед переносом */
-                    app_gpx_repair_and_close(src_path);
-                    snprintf(dst_path, sizeof(dst_path), "%s/%s", DIR_GPS_RD, entry->d_name);
-                    rename(src_path, dst_path);
-                    ESP_LOGI(TAG, "Moved leftover GPS file to ready: %s", entry->d_name);
+        xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+        DIR *dir = opendir(wk_dir);
+        if (dir) {
+            struct dirent *entry;
+            while ((entry = readdir(dir)) != NULL) {
+                if (entry->d_type == DT_REG) {
+                    strncpy(filename, entry->d_name, sizeof(filename) - 1);
+                    filename[sizeof(filename) - 1] = '\0';
+                    found = true;
+                    break;
                 }
             }
+            closedir(dir);
         }
-        closedir(dir);
-    }
 
-    // 2. Очистка каталога WiFi
-    dir = opendir(DIR_WIFI_WK);
-    if (dir) {
-        while ((entry = readdir(dir)) != NULL) {
-            if (entry->d_type == DT_REG) {
-                snprintf(src_path, sizeof(src_path), "%s/%s", DIR_WIFI_WK, entry->d_name);
-                struct stat st;
-                /* P-4: используем конфигурируемый порог */
-                uint32_t min_size = g_app_config.min_track_size;
-                if (min_size == 0) min_size = 1000;
-                if (stat(src_path, &st) == 0 && (uint32_t)st.st_size < min_size) {
-                    unlink(src_path);
-                    ESP_LOGI(TAG, "Deleted small WiFi file (%ld bytes < %lu): %s",
-                             (long)st.st_size, (unsigned long)min_size, entry->d_name);
-                } else {
-                    /* W-1: ремонт последней строки CSV перед переносом */
-                    esp_err_t repair_ret = app_wigle_repair_csv(src_path);
-                    if (repair_ret != ESP_OK) {
-                        ESP_LOGW(TAG, "CSV repair failed for '%s', moving anyway", entry->d_name);
-                    }
-                    snprintf(dst_path, sizeof(dst_path), "%s/%s", DIR_WIFI_RD, entry->d_name);
-                    rename(src_path, dst_path);
-                    ESP_LOGI(TAG, "Moved leftover WiFi file to ready: %s", entry->d_name);
+        if (!found) {
+            xSemaphoreGive(g_sd_mutex);
+            break;
+        }
+
+        snprintf(src_path, sizeof(src_path), "%s/%s", wk_dir, filename);
+        snprintf(dst_path, sizeof(dst_path), "%s/%s", rd_dir, filename);
+
+        struct stat st;
+        uint32_t min_size = g_app_config.min_track_size;
+        if (min_size == 0) {
+            min_size = 1000;
+        }
+
+        if (stat(src_path, &st) == 0 && (uint32_t)st.st_size < min_size) {
+            if (unlink(src_path) != 0) {
+                ESP_LOGE(TAG, "Failed to delete small %s file '%s': errno=%d",
+                         kind, filename, errno);
+                xSemaphoreGive(g_sd_mutex);
+                break;
+            }
+            ESP_LOGI(TAG, "Deleted small %s file (%ld bytes < %lu): %s",
+                     kind, (long)st.st_size, (unsigned long)min_size, filename);
+        } else {
+            if (is_gpx) {
+                app_gpx_repair_and_close(src_path);
+            } else {
+                esp_err_t repair_ret = app_wigle_repair_csv(src_path);
+                if (repair_ret != ESP_OK) {
+                    ESP_LOGW(TAG, "CSV repair failed for '%s', moving anyway", filename);
                 }
             }
+
+            /* Проверяем, существует ли файл после ремонта (пустой/битый мог быть удалён) */
+            if (stat(src_path, &st) == 0) {
+                if (app_sdcard_safe_rename(src_path, dst_path) != ESP_OK) {
+                    ESP_LOGE(TAG, "Failed to move leftover %s file '%s' to ready dir",
+                             kind, filename);
+                    xSemaphoreGive(g_sd_mutex);
+                    break;
+                }
+                ESP_LOGI(TAG, "Moved leftover %s file to ready: %s", kind, filename);
+            }
         }
-        closedir(dir);
+
+        xSemaphoreGive(g_sd_mutex);
+        processed++;
     }
 
-    xSemaphoreGive(g_sd_mutex);
+    if (processed >= max_files_per_boot) {
+        ESP_LOGW(TAG, "Reached cleanup limit (%d files) in %s", max_files_per_boot, wk_dir);
+    }
+}
+
+void app_sdcard_cleanup_work_dirs(void)
+{
+    if (!g_sd_mutex || !s_sd_mounted) {
+        return;
+    }
+
+    cleanup_work_dir(DIR_GPS_WK, DIR_GPS_RD, true);
+    cleanup_work_dir(DIR_WIFI_WK, DIR_WIFI_RD, false);
 }
