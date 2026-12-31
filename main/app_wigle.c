@@ -1,20 +1,13 @@
 /**
  * @file app_wigle.c
  * @brief Реализация фонового сканирования WiFi и форматирования Wigle CSV v1.4.
- *
- * Изменения:
- *  W-1: реализована app_wigle_repair_csv() — восстановление последней строки CSV
- *       путём обратного поиска по символу \n с проверкой формата (11 полей).
- *  R-2: guard-флаг предотвращает двойной запуск задачи.
- *  R-3: app_buzzer_play() вызывается ПОСЛЕ освобождения g_sd_mutex.
- *  R-1: задача не запускается при активном веб-сервере (управляется из main.c).
- *  W-2: периодический fsync каждые 64 строки данных для гарантии физической записи на SD.
  */
 
 #include "app_wigle.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "esp_wifi.h"
@@ -31,17 +24,20 @@ static const char *TAG = "WIGLE";
 
 static FILE *s_current_wifi_file = NULL;
 static char s_current_wifi_path[256] = {0};
+static volatile bool s_wigle_shutdown = false;
 
 /** Счётчик записанных строк данных CSV для периодического fsync */
 static uint32_t s_csv_lines_written = 0;
 
 /** Интервал вызова fsync (каждые N строк данных) */
-#define CSV_FSYNC_INTERVAL 64
+#define CSV_FSYNC_INTERVAL    64
+#define CSV_REPAIR_CHUNK_SIZE 1024
+#define CSV_MAX_AP_RECORDS    128
 
 /* Минимальная длина корректной строки данных CSV (приблизительно) */
 #define CSV_MIN_LINE_LEN 40
 /* Ожидаемое количество полей в строке данных Wigle CSV v1.4 */
-#define CSV_FIELD_COUNT 11
+#define CSV_FIELD_COUNT  11
 
 static const char *app_wigle_auth_to_str(wifi_auth_mode_t auth)
 {
@@ -59,21 +55,107 @@ static const char *app_wigle_auth_to_str(wifi_auth_mode_t auth)
 }
 
 /**
- * @brief Подсчитывает количество запятых в строке (не вложенных).
- *        Используется для проверки формата CSV строки.
+ * @brief Санитизация SSID перед записью в CSV: замена разделителей и управляющих символов на пробел.
+ */
+static void sanitize_csv_ssid(const uint8_t *src_ssid, char *dst, size_t dst_size)
+{
+    if (dst == NULL || dst_size == 0) {
+        return;
+    }
+
+    size_t max_len = (dst_size - 1 < 32) ? (dst_size - 1) : 32;
+    size_t i = 0;
+    for (; i < max_len && src_ssid[i] != '\0'; i++) {
+        uint8_t c = src_ssid[i];
+        if (c == ',' || c == '\r' || c == '\n' || c == '"' || c < 0x20 || c == 0x7F) {
+            dst[i] = ' ';
+        } else {
+            dst[i] = (char)c;
+        }
+    }
+    dst[i] = '\0';
+}
+
+/**
+ * @brief Закрывает активный CSV-файл под защитой g_sd_mutex с fflush и fsync.
+ */
+static void close_active_wifi_locked(void)
+{
+    if (s_current_wifi_file == NULL) {
+        return;
+    }
+
+    if (fflush(s_current_wifi_file) != 0) {
+        ESP_LOGW(TAG, "CSV fflush failed on close: errno=%d", errno);
+    }
+    int fd = fileno(s_current_wifi_file);
+    if (fd >= 0 && fsync(fd) != 0) {
+        ESP_LOGW(TAG, "CSV fsync failed on close: errno=%d", errno);
+    }
+    if (fclose(s_current_wifi_file) != 0) {
+        ESP_LOGW(TAG, "CSV fclose failed: errno=%d", errno);
+    }
+
+    s_current_wifi_file = NULL;
+    s_csv_lines_written = 0;
+}
+
+void app_wigle_shutdown(void)
+{
+    s_wigle_shutdown = true;
+
+    if (g_sd_mutex != NULL) {
+        xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+        close_active_wifi_locked();
+        xSemaphoreGive(g_sd_mutex);
+    }
+}
+
+/**
+ * @brief Подсчитывает количество запятых в строке.
  */
 static int count_commas(const char *line, size_t len)
 {
     int count = 0;
     for (size_t i = 0; i < len; i++) {
-        if (line[i] == ',') count++;
+        if (line[i] == ',') {
+            count++;
+        }
     }
     return count;
 }
 
 /**
+ * @brief Блочный обратный поиск символа '\n' строго до позиции end_pos.
+ */
+static long find_prev_newline(FILE *f, char *chunk, size_t chunk_size, long end_pos)
+{
+    long block_end = end_pos;
+    while (block_end > 0) {
+        long block_start = (block_end > (long)chunk_size)
+                               ? (block_end - (long)chunk_size)
+                               : 0;
+        size_t to_read = (size_t)(block_end - block_start);
+        if (fseek(f, block_start, SEEK_SET) != 0) {
+            return -1;
+        }
+        size_t rd = fread(chunk, 1, to_read, f);
+        if (rd == 0) {
+            return -1;
+        }
+        for (long i = (long)rd - 1; i >= 0; i--) {
+            if (chunk[i] == '\n') {
+                return block_start + i;
+            }
+        }
+        block_end = block_start;
+    }
+    return -1;
+}
+
+/**
  * @brief Проверяет и восстанавливает последнюю строку Wigle CSV файла.
- *        Алгоритм: обратный поиск по символу \n, проверка 11 полей CSV.
+ *        Блочный поиск с конца; ftruncate вызывается один раз после поиска валидной строки.
  *        Должна вызываться под мьютексом g_sd_mutex.
  */
 esp_err_t app_wigle_repair_csv(const char *filepath)
@@ -84,104 +166,98 @@ esp_err_t app_wigle_repair_csv(const char *filepath)
 
     FILE *f = fopen(filepath, "r+b");
     if (f == NULL) {
-        ESP_LOGE(TAG, "Failed to open CSV for repair: %s", filepath);
+        ESP_LOGE(TAG, "Failed to open CSV for repair: %s (errno=%d)", filepath, errno);
         return ESP_ERR_NOT_FOUND;
     }
 
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return ESP_FAIL;
+    }
     long size = ftell(f);
     if (size <= 0) {
         fclose(f);
         return ESP_OK;
     }
 
-    int fd = fileno(f);
+    char *chunk = (char *)malloc(CSV_REPAIR_CHUNK_SIZE);
+    if (chunk == NULL) {
+        ESP_LOGE(TAG, "Failed to allocate CSV repair chunk buffer");
+        fclose(f);
+        return ESP_ERR_NO_MEM;
+    }
 
-    /* Ограничение итераций: не более size / CSV_MIN_LINE_LEN + 2 */
-    long max_iter   = size / CSV_MIN_LINE_LEN + 2;
+    int fd = fileno(f);
+    long max_iter = size / CSV_MIN_LINE_LEN + 2;
     long search_pos = size;
+    long valid_end = -1;
     char line_buf[512];
 
     for (long iter = 0; iter < max_iter && search_pos > 0; iter++) {
-        /* Ищем \n с конца текущей позиции */
-        long nl_pos = -1;
-        long scan   = search_pos - 1;
-        while (scan >= 0) {
-            fseek(f, scan, SEEK_SET);
-            int c = fgetc(f);
-            if (c == '\n') {
-                nl_pos = scan;
-                break;
-            }
-            scan--;
-        }
-
+        long nl_pos = find_prev_newline(f, chunk, CSV_REPAIR_CHUNK_SIZE, search_pos);
         if (nl_pos < 0) {
-            /* Не нашли \n — файл состоит из одной строки без \n */
             break;
         }
 
-        /* Усекаем файл до nl_pos (включительно, т.е. до nl_pos+1 символов) */
-        fflush(f);
-        if (fd >= 0) {
-            ftruncate(fd, nl_pos + 1);
-        }
-        fflush(f);
-        fseek(f, nl_pos + 1, SEEK_SET);
-
-        /* Ищем предыдущий \n, чтобы вычитать строку перед найденным \n */
-        long prev_nl = -1;
-        for (long s2 = nl_pos - 1; s2 >= 0; s2--) {
-            fseek(f, s2, SEEK_SET);
-            if (fgetc(f) == '\n') {
-                prev_nl = s2;
-                break;
-            }
-        }
-
+        long prev_nl = find_prev_newline(f, chunk, CSV_REPAIR_CHUNK_SIZE, nl_pos);
         long line_start = prev_nl + 1;
-        long line_len   = nl_pos - line_start;
+        long line_len = nl_pos - line_start;
 
-        if (line_len <= 0) {
-            /* Пустая строка — продолжаем поиск выше */
-            search_pos = nl_pos;
-            continue;
+        if (line_len > 0 && line_len < (long)(sizeof(line_buf) - 1)) {
+            if (fseek(f, line_start, SEEK_SET) == 0) {
+                size_t rd = fread(line_buf, 1, (size_t)line_len, f);
+                line_buf[rd] = '\0';
+
+                /* Убираем возможный \r в конце CRLF-строки */
+                if (rd > 0 && line_buf[rd - 1] == '\r') {
+                    line_buf[rd - 1] = '\0';
+                    rd--;
+                }
+
+                if (strncmp(line_buf, "WigleWifi", 9) == 0 ||
+                    strncmp(line_buf, "MAC,", 4) == 0) {
+                    ESP_LOGI(TAG, "CSV '%s' contains only header lines, OK", filepath);
+                    valid_end = nl_pos + 1;
+                    break;
+                }
+
+                int commas = count_commas(line_buf, rd);
+                if (commas == CSV_FIELD_COUNT - 1) {
+                    ESP_LOGI(TAG, "CSV '%s' last valid line ends at %ld (%d fields)",
+                             filepath, nl_pos + 1, CSV_FIELD_COUNT);
+                    valid_end = nl_pos + 1;
+                    break;
+                }
+            }
         }
 
-        if (line_len < (long)(sizeof(line_buf) - 1)) {
-            fseek(f, line_start, SEEK_SET);
-            size_t rd = fread(line_buf, 1, (size_t)line_len, f);
-            line_buf[rd] = '\0';
-
-            /* Пропускаем строки заголовков (начинаются с "WigleWifi" или "MAC,") */
-            if (strncmp(line_buf, "WigleWifi", 9) == 0 ||
-                strncmp(line_buf, "MAC,", 4) == 0) {
-                /* Файл содержит только заголовки — это нормально */
-                ESP_LOGI(TAG, "CSV '%s' contains only header lines, OK", filepath);
-                fclose(f);
-                return ESP_OK;
-            }
-
-            /* Проверяем: ровно (CSV_FIELD_COUNT - 1) запятых = CSV_FIELD_COUNT полей */
-            int commas = count_commas(line_buf, rd);
-            if (commas == CSV_FIELD_COUNT - 1) {
-                /* Строка корректна */
-                ESP_LOGI(TAG, "CSV '%s' last line is valid (%d fields)", filepath, CSV_FIELD_COUNT);
-                fclose(f);
-                return ESP_OK;
-            }
-
-            ESP_LOGD(TAG, "CSV line has %d commas (expected %d), retrying...",
-                     commas, CSV_FIELD_COUNT - 1);
-        }
-
-        /* Строка некорректна — продолжаем поиск выше */
         search_pos = nl_pos;
     }
 
+    free(chunk);
+
+    if (valid_end <= 0) {
+        fclose(f);
+        ESP_LOGW(TAG, "CSV '%s': no valid data line found after repair attempts", filepath);
+        return ESP_FAIL;
+    }
+
+    if (valid_end < size) {
+        fflush(f);
+        if (fd < 0 || ftruncate(fd, valid_end) != 0) {
+            ESP_LOGE(TAG, "ftruncate('%s', %ld) failed: errno=%d", filepath, valid_end, errno);
+            fclose(f);
+            return ESP_FAIL;
+        }
+        fflush(f);
+        ESP_LOGW(TAG, "Truncated CSV '%s' to byte %ld (was %ld)", filepath, valid_end, size);
+    }
+
+    if (fd >= 0 && fsync(fd) != 0) {
+        ESP_LOGW(TAG, "fsync failed during CSV repair '%s': errno=%d", filepath, errno);
+    }
     fclose(f);
-    ESP_LOGW(TAG, "CSV '%s': no valid data line found after repair attempts", filepath);
-    return ESP_FAIL;
+    return ESP_OK;
 }
 
 typedef enum {
@@ -190,6 +266,16 @@ typedef enum {
     SCAN_BACKOFF
 } scan_state_t;
 
+static const char *scan_state_to_str(scan_state_t st)
+{
+    switch (st) {
+    case SCAN_ACTIVE:  return "ACTIVE";
+    case SCAN_PAUSED:  return "PAUSED";
+    case SCAN_BACKOFF: return "BACKOFF";
+    default:           return "UNKNOWN";
+    }
+}
+
 static void app_wigle_task(void *pvParameters)
 {
     ubx_nav_pvt_t pvt;
@@ -197,16 +283,43 @@ static void app_wigle_task(void *pvParameters)
     int ap_found_count = 0;
     int ap_lost_count = 0;
     const int THRESHOLD = 3;
+    uint32_t cycle_count = 0;
+    uint16_t last_ap_count = 0;
+    bool last_target_seen = false;
+    bool last_fix_ok = false;
+    uint32_t total_lines_in_file = 0;
+    uint32_t no_fix_skips = 0;
+    long last_file_size = -1;
+    TickType_t last_scan_err_tick = 0;
+    bool scan_err_logged = false;
+
+    ESP_LOGI(TAG, "Wigle task started (target='%s', limit=%lu B)",
+             g_app_config.wifi_ssid, (unsigned long)g_app_config.filesize_limit);
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(5000)); /* Сканирование раз в 5 секунд */
+        cycle_count++;
+
+        if ((cycle_count % 12) == 0) {
+            const char *active_name = (s_current_wifi_file != NULL) ? s_current_wifi_path : "none";
+            ESP_LOGI(TAG, "Wigle 60s: state=%s, last_aps=%u, target_seen=%d, fix_ok=%d, file='%s', lines=%lu, size=%ld B, no_fix=%lu",
+                     scan_state_to_str(state), (unsigned)last_ap_count,
+                     last_target_seen, last_fix_ok, active_name,
+                     (unsigned long)total_lines_in_file, last_file_size,
+                     (unsigned long)no_fix_skips);
+            no_fix_skips = 0;
+        }
+
+        if (s_wigle_shutdown) {
+            continue;
+        }
 
         EventBits_t bits = xEventGroupGetBits(g_network_event_group);
         bool wifi_locked = (bits & BIT_WIFI_FAILED) != 0;
 
         if (state == SCAN_PAUSED) {
             if (wifi_locked) {
-                ESP_LOGW(TAG, "WiFi locked out. Scanner entering BACKOFF state.");
+                ESP_LOGW(TAG, "FSM: PAUSED -> BACKOFF (BIT_WIFI_FAILED set)");
                 state = SCAN_BACKOFF;
                 ap_lost_count = 0;
             }
@@ -227,12 +340,24 @@ static void app_wigle_task(void *pvParameters)
             }
         };
 
-        if (esp_wifi_scan_start(&scan_config, true) != ESP_OK) {
+        esp_err_t scan_err = esp_wifi_scan_start(&scan_config, true);
+        if (scan_err != ESP_OK) {
+            TickType_t now = xTaskGetTickCount();
+            if (!scan_err_logged || (now - last_scan_err_tick) >= pdMS_TO_TICKS(60000)) {
+                scan_err_logged = true;
+                last_scan_err_tick = now;
+                ESP_LOGW(TAG, "esp_wifi_scan_start failed: %s", esp_err_to_name(scan_err));
+            }
             continue;
         }
+        scan_err_logged = false;
 
         uint16_t ap_count = 0;
         esp_wifi_scan_get_ap_num(&ap_count);
+        if (ap_count > CSV_MAX_AP_RECORDS) {
+            ap_count = CSV_MAX_AP_RECORDS;
+        }
+        last_ap_count = ap_count;
         bool target_ap_found = false;
 
         wifi_ap_record_t *ap_records = NULL;
@@ -254,10 +379,13 @@ static void app_wigle_task(void *pvParameters)
                     break;
                 }
             }
+            last_target_seen = target_ap_found;
 
-            /* Запись на SD только в состоянии SCAN_ACTIVE */
-            if (state == SCAN_ACTIVE) {
-                if (app_gnss_get_latest_pvt(&pvt) && app_gnss_is_fix_valid()) {
+            /* Запись на SD только в состоянии SCAN_ACTIVE и при смонтированной карте */
+            if (state == SCAN_ACTIVE && !s_wigle_shutdown &&
+                g_sd_mutex != NULL && app_sdcard_is_mounted()) {
+                if (app_gnss_get_valid_pvt(&pvt, 5000)) {
+                    last_fix_ok = true;
                     char date_str[32];
                     char time_str[32];
                     snprintf(date_str, sizeof(date_str), "%04d-%02d-%02d", pvt.year, pvt.month, pvt.day);
@@ -266,66 +394,127 @@ static void app_wigle_task(void *pvParameters)
                     bool play_rotate = false;
                     xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
 
-                    if (s_current_wifi_file == NULL) {
-                        snprintf(s_current_wifi_path, sizeof(s_current_wifi_path),
-                                 "%s/wifi-%s_%s.csv", DIR_WIFI_WK, date_str, time_str);
+                    if (!s_wigle_shutdown && app_sdcard_is_mounted()) {
+                        if (s_current_wifi_file == NULL) {
+                            snprintf(s_current_wifi_path, sizeof(s_current_wifi_path),
+                                     "%s/wifi-%s_%s.csv", DIR_WIFI_WK, date_str, time_str);
+                            struct stat st;
+                            if (stat(s_current_wifi_path, &st) == 0) {
+                                for (unsigned suffix = 1; suffix <= 99; suffix++) {
+                                    snprintf(s_current_wifi_path, sizeof(s_current_wifi_path),
+                                             "%s/wifi-%s_%s_%u.csv", DIR_WIFI_WK, date_str, time_str, suffix);
+                                    if (stat(s_current_wifi_path, &st) != 0) {
+                                        break;
+                                    }
+                                }
+                            }
 
-                        s_current_wifi_file = fopen(s_current_wifi_path, "w");
+                            s_current_wifi_file = fopen(s_current_wifi_path, "w");
+                            if (s_current_wifi_file != NULL) {
+                                int hdr_ret = fprintf(s_current_wifi_file,
+                                        "WigleWifi-1.4,appRelease=2.26,model=HomeModel,release=0.0.2,"
+                                        "device=esp32Wardriving,display=none,board=esp32-based,brand=Espressif\n"
+                                        "MAC,SSID,AuthMode,FirstSeen,Channel,RSSI,"
+                                        "CurrentLatitude,CurrentLongitude,AltitudeMeters,AccuracyMeters,Type\n");
+                                int fd = fileno(s_current_wifi_file);
+                                int flush_rc = fflush(s_current_wifi_file);
+                                int fsync_rc = (fd >= 0) ? fsync(fd) : -1;
+                                if (hdr_ret <= 0 || flush_rc != 0 || (fd >= 0 && fsync_rc != 0)) {
+                                    ESP_LOGE(TAG, "Failed to write CSV header to '%s': hdr_ret=%d, flush=%d, fsync=%d, errno=%d",
+                                             s_current_wifi_path, hdr_ret, flush_rc, fsync_rc, errno);
+                                    fclose(s_current_wifi_file);
+                                    unlink(s_current_wifi_path);
+                                    s_current_wifi_file = NULL;
+                                    last_file_size = -1;
+                                } else {
+                                    s_csv_lines_written = 0;
+                                    total_lines_in_file = 0;
+                                    last_file_size = ftell(s_current_wifi_file);
+                                    ESP_LOGI(TAG, "Created new Wigle CSV file: %s", s_current_wifi_path);
+                                }
+                            } else {
+                                ESP_LOGE(TAG, "Failed to open new CSV file '%s': errno=%d",
+                                         s_current_wifi_path, errno);
+                            }
+                        }
+
                         if (s_current_wifi_file != NULL) {
-                            fprintf(s_current_wifi_file,
-                                    "WigleWifi-1.4,appRelease=2.26,model=HomeModel,release=0.0.2,"
-                                    "device=esp32Wardriving,display=none,board=esp32-based,brand=Espressif\n"
-                                    "MAC,SSID,AuthMode,FirstSeen,Channel,RSSI,"
-                                    "CurrentLatitude,CurrentLongitude,AltitudeMeters,AccuracyMeters,Type\n");
-                            fflush(s_current_wifi_file);
-                            ESP_LOGI(TAG, "Created new Wigle CSV file: %s", s_current_wifi_path);
-                        }
-                    }
+                            double lat = pvt.lat    * 1e-7;
+                            double lon = pvt.lon    * 1e-7;
+                            double alt = pvt.height * 1e-3;
+                            double acc = pvt.hAcc   * 1e-3;
+                            bool io_ok = true;
 
-                    if (s_current_wifi_file != NULL) {
-                        double lat = pvt.lat    * 1e-7;
-                        double lon = pvt.lon    * 1e-7;
-                        double alt = pvt.height * 1e-3;
-                        double acc = pvt.hAcc   * 1e-3;
+                            for (uint16_t i = 0; i < ap_count; i++) {
+                                char bssid_str[20];
+                                char safe_ssid[33];
+                                snprintf(bssid_str, sizeof(bssid_str), "%02x:%02x:%02x:%02x:%02x:%02x",
+                                         ap_records[i].bssid[0], ap_records[i].bssid[1], ap_records[i].bssid[2],
+                                         ap_records[i].bssid[3], ap_records[i].bssid[4], ap_records[i].bssid[5]);
+                                sanitize_csv_ssid(ap_records[i].ssid, safe_ssid, sizeof(safe_ssid));
 
-                        for (uint16_t i = 0; i < ap_count; i++) {
-                            char bssid_str[20];
-                            snprintf(bssid_str, sizeof(bssid_str), "%02x:%02x:%02x:%02x:%02x:%02x",
-                                     ap_records[i].bssid[0], ap_records[i].bssid[1], ap_records[i].bssid[2],
-                                     ap_records[i].bssid[3], ap_records[i].bssid[4], ap_records[i].bssid[5]);
+                                int wr_ret = fprintf(s_current_wifi_file,
+                                        "%s,%s,%s,%s %02d:%02d:%02d,%d,%d,%.8f,%.8f,%d,%.8f,WIFI\n",
+                                        bssid_str,
+                                        safe_ssid,
+                                        app_wigle_auth_to_str(ap_records[i].authmode),
+                                        date_str, pvt.hour, pvt.min, pvt.sec,
+                                        ap_records[i].primary,
+                                        ap_records[i].rssi,
+                                        lat, lon, (int)alt, acc);
+                                if (wr_ret <= 0) {
+                                    io_ok = false;
+                                    break;
+                                }
+                                s_csv_lines_written++;
+                                total_lines_in_file++;
+                            }
 
-                            fprintf(s_current_wifi_file,
-                                    "%s,%s,%s,%s %02d:%02d:%02d,%d,%d,%.8f,%.8f,%d,%.8f,WIFI\n",
-                                    bssid_str,
-                                    (char *)ap_records[i].ssid,
-                                    app_wigle_auth_to_str(ap_records[i].authmode),
-                                    date_str, pvt.hour, pvt.min, pvt.sec,
-                                    ap_records[i].primary,
-                                    ap_records[i].rssi,
-                                    lat, lon, (int)alt, acc);
-                            s_csv_lines_written++;
-                        }
-                        fflush(s_current_wifi_file);
+                            if (io_ok && fflush(s_current_wifi_file) != 0) {
+                                io_ok = false;
+                            }
 
-                        /* Периодический fsync для гарантии физической записи на SD-карту */
-                        if (s_csv_lines_written >= CSV_FSYNC_INTERVAL) {
-                            fsync(fileno(s_current_wifi_file));
-                            s_csv_lines_written = 0;
-                        }
+                            /* Периодический fsync для гарантии физической записи на SD-карту */
+                            if (io_ok && s_csv_lines_written >= CSV_FSYNC_INTERVAL) {
+                                int fd = fileno(s_current_wifi_file);
+                                if (fd >= 0 && fsync(fd) != 0) {
+                                    io_ok = false;
+                                } else {
+                                    s_csv_lines_written = 0;
+                                }
+                            }
 
-                        fseek(s_current_wifi_file, 0, SEEK_END);
-                        long current_size = ftell(s_current_wifi_file);
-                        if (current_size >= (long)g_app_config.filesize_limit) {
-                            fclose(s_current_wifi_file);
-                            s_current_wifi_file = NULL;
-                            s_csv_lines_written = 0;
+                            if (!io_ok) {
+                                ESP_LOGE(TAG, "CSV write/sync error on '%s': errno=%d. Closing file.",
+                                         s_current_wifi_path, errno);
+                                fclose(s_current_wifi_file);
+                                s_current_wifi_file = NULL;
+                                s_csv_lines_written = 0;
+                                total_lines_in_file = 0;
+                                last_file_size = -1;
+                            } else {
+                                long current_size = ftell(s_current_wifi_file);
+                                last_file_size = current_size;
+                                if (current_size >= 0 &&
+                                    (uint64_t)current_size >= (uint64_t)g_app_config.filesize_limit) {
+                                    close_active_wifi_locked();
+                                    total_lines_in_file = 0;
+                                    last_file_size = -1;
 
-                            char ready_path[256];
-                            snprintf(ready_path, sizeof(ready_path), "%s/wifi-%s_%s.csv",
-                                     DIR_WIFI_RD, date_str, time_str);
-                            rename(s_current_wifi_path, ready_path);
-                            ESP_LOGI(TAG, "Wigle CSV reached size limit. Rotated.");
-                            play_rotate = true;
+                                    const char *base = strrchr(s_current_wifi_path, '/');
+                                    base = (base != NULL) ? (base + 1) : s_current_wifi_path;
+
+                                    char ready_path[300];
+                                    snprintf(ready_path, sizeof(ready_path), "%s/%s", DIR_WIFI_RD, base);
+                                    if (app_sdcard_safe_rename(s_current_wifi_path, ready_path) == ESP_OK) {
+                                        ESP_LOGI(TAG, "Wigle CSV reached size limit. Rotated to %s.", ready_path);
+                                        play_rotate = true;
+                                    } else {
+                                        ESP_LOGE(TAG, "Failed to rotate CSV '%s' -> '%s'",
+                                                 s_current_wifi_path, ready_path);
+                                    }
+                                }
+                            }
                         }
                     }
                     xSemaphoreGive(g_sd_mutex);
@@ -333,9 +522,14 @@ static void app_wigle_task(void *pvParameters)
                     if (play_rotate) {
                         app_buzzer_play(APP_BUZZER_FILE_ROTATE);
                     }
+                } else {
+                    last_fix_ok = false;
+                    no_fix_skips++;
                 }
             }
             free(ap_records);
+        } else {
+            last_target_seen = false;
         }
 
         /* Обработка переходов конечного автомата (FSM) */
@@ -343,7 +537,7 @@ static void app_wigle_task(void *pvParameters)
             if (target_ap_found) {
                 ap_found_count++;
                 if (ap_found_count >= THRESHOLD) {
-                    ESP_LOGI(TAG, "Target AP stable. Triggering WiFi connection.");
+                    ESP_LOGI(TAG, "FSM: ACTIVE -> PAUSED (Target AP stable, triggering WiFi)");
                     xEventGroupSetBits(g_network_event_group, BIT_AP_AVAILABLE);
                     state = SCAN_PAUSED;
                 }
@@ -354,7 +548,7 @@ static void app_wigle_task(void *pvParameters)
             if (!target_ap_found) {
                 ap_lost_count++;
                 if (ap_lost_count >= THRESHOLD) {
-                    ESP_LOGI(TAG, "Target AP successfully cleared. Resuming Wardriving.");
+                    ESP_LOGI(TAG, "FSM: BACKOFF -> ACTIVE (Target AP cleared, resuming Wardriving)");
                     xEventGroupClearBits(g_network_event_group, BIT_AP_AVAILABLE);
                     state = SCAN_ACTIVE;
                     ap_found_count = 0;
@@ -368,13 +562,13 @@ static void app_wigle_task(void *pvParameters)
 
 esp_err_t app_wigle_init(void)
 {
-    /* R-2: guard-флаг предотвращает двойной запуск задачи */
     static bool s_initialized = false;
     if (s_initialized) {
         ESP_LOGW(TAG, "app_wigle_init() called more than once — ignored");
         return ESP_OK;
     }
     s_initialized = true;
+    s_wigle_shutdown = false;
 
     xTaskCreatePinnedToCore(app_wigle_task, "wigle_task", 4096, NULL, 3, NULL, 1);
     return ESP_OK;

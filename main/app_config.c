@@ -5,7 +5,11 @@
 
 #include "app_config.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include "cJSON.h"
 #include "nvs_flash.h"
 #include "nvs.h"
@@ -14,6 +18,8 @@
 #include "app_sdcard.h"
 
 static const char *TAG = "CONFIG";
+#define CONFIG_TMP_PATH     "/sdcard/config.json.tmp"
+#define CONFIG_BAK_TMP_PATH "/sdcard/config.json.bak.tmp"
 
 app_config_t g_app_config;
 
@@ -86,17 +92,37 @@ static bool app_config_load_nvs(app_config_t *out_cfg)
     // Заполняем дефолтными значениями перед чтением блоба для бесшовной OTA-миграции
     app_config_get_defaults(out_cfg);
 
-    size_t read_size = (stored_size > sizeof(app_config_t)) ? sizeof(app_config_t) : stored_size;
-    err = nvs_get_blob(handle, "cfg_blob", out_cfg, &read_size);
+    /* Читаем блоб целиком во временный буфер: при откате (Rollback) stored_size
+     * может быть больше sizeof(app_config_t), и прямое чтение вернёт ESP_ERR_NVS_INVALID_LENGTH */
+    void *tmp_buf = malloc(stored_size);
+    if (tmp_buf == NULL) {
+        nvs_close(handle);
+        ESP_LOGE(TAG, "Failed to allocate %u bytes for NVS config blob", (unsigned)stored_size);
+        return false;
+    }
+
+    size_t read_size = stored_size;
+    err = nvs_get_blob(handle, "cfg_blob", tmp_buf, &read_size);
     nvs_close(handle);
 
-    if (err == ESP_OK && out_cfg->config_magic == APP_CONFIG_MAGIC) {
-        if (stored_size != sizeof(app_config_t)) {
-            ESP_LOGW(TAG, "OTA NVS structure size migration: stored=%u, current=%u. Upgrading NVS...",
+    if (err != ESP_OK) {
+        free(tmp_buf);
+        return false;
+    }
+
+    size_t copy_size = (read_size > sizeof(app_config_t)) ? sizeof(app_config_t) : read_size;
+    memcpy(out_cfg, tmp_buf, copy_size);
+    free(tmp_buf);
+
+    if (out_cfg->config_magic == APP_CONFIG_MAGIC) {
+        if (stored_size < sizeof(app_config_t)) {
+            ESP_LOGW(TAG, "OTA NVS structure upgrade: stored=%u, current=%u. Upgrading NVS...",
                      (unsigned)stored_size, (unsigned)sizeof(app_config_t));
-            // Записываем обновлённую структуру в NVS
             g_app_config = *out_cfg;
             app_config_save_nvs();
+        } else if (stored_size > sizeof(app_config_t)) {
+            ESP_LOGW(TAG, "OTA Rollback detected for NVS config: stored=%u > current=%u. Keeping stored NVS intact.",
+                     (unsigned)stored_size, (unsigned)sizeof(app_config_t));
         } else {
             ESP_LOGI(TAG, "Valid configuration restored from NVS");
         }
@@ -216,10 +242,14 @@ static bool app_config_parse_json(const char *json_str, app_config_t *cfg)
 
 bool app_config_read_sd_json(app_config_t *out_cfg)
 {
-    if (g_sd_mutex) xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+    if (g_sd_mutex == NULL || !app_sdcard_is_mounted()) {
+        return false;
+    }
+
+    xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
     FILE *f = fopen(CONFIG_FILE_PATH, "r");
     if (f == NULL) {
-        if (g_sd_mutex) xSemaphoreGive(g_sd_mutex);
+        xSemaphoreGive(g_sd_mutex);
         ESP_LOGI(TAG, "Config file %s not found", CONFIG_FILE_PATH);
         return false;
     }
@@ -230,7 +260,7 @@ bool app_config_read_sd_json(app_config_t *out_cfg)
 
     if (fsize <= 0 || fsize > 8192) {
         fclose(f);
-        if (g_sd_mutex) xSemaphoreGive(g_sd_mutex);
+        xSemaphoreGive(g_sd_mutex);
         ESP_LOGE(TAG, "Invalid config file size: %ld", fsize);
         return false;
     }
@@ -238,14 +268,14 @@ bool app_config_read_sd_json(app_config_t *out_cfg)
     char *buf = (char *)malloc(fsize + 1);
     if (buf == NULL) {
         fclose(f);
-        if (g_sd_mutex) xSemaphoreGive(g_sd_mutex);
+        xSemaphoreGive(g_sd_mutex);
         ESP_LOGE(TAG, "Memory allocation failed for config read");
         return false;
     }
 
     size_t read_bytes = fread(buf, 1, fsize, f);
     fclose(f);
-    if (g_sd_mutex) xSemaphoreGive(g_sd_mutex);
+    xSemaphoreGive(g_sd_mutex);
     
     ESP_LOGI(TAG, "Successfully read %zu bytes from %s", read_bytes, CONFIG_FILE_PATH);
     
@@ -254,6 +284,23 @@ bool app_config_read_sd_json(app_config_t *out_cfg)
     bool parsed = app_config_parse_json(buf, out_cfg);
     free(buf);
     return parsed;
+}
+
+static void log_active_config(void)
+{
+    /* Пароли (wifi_passwd, ftp_passwd, webserver_passwd) намеренно не логируются */
+    ESP_LOGI(TAG, "Config active: module_id='%s', ssid='%s', ftp='%s:%u' (user='%s'), gps_send=%d, wifi_send=%d, ftp_beep=%d",
+             g_app_config.module_id, g_app_config.wifi_ssid,
+             g_app_config.ftp_address, (unsigned)g_app_config.ftp_port,
+             g_app_config.ftp_user, g_app_config.gps_send,
+             g_app_config.wifi_send, g_app_config.ftp_beep);
+    ESP_LOGI(TAG, "Config params: filesize=%lu, min_track_size=%lu, pdop_mask=%u, pacc_mask=%u, tz=%d, web_en=%d",
+             (unsigned long)g_app_config.filesize_limit,
+             (unsigned long)g_app_config.min_track_size,
+             (unsigned)g_app_config.pdop_mask,
+             (unsigned)g_app_config.pacc_mask,
+             (int)g_app_config.timezone_offset,
+             g_app_config.webserver_enable);
 }
 
 esp_err_t app_config_load(void)
@@ -271,6 +318,7 @@ esp_err_t app_config_load(void)
             ESP_LOGI(TAG, "No valid NVS config found. Primary initialization from SD card config.json...");
             g_app_config = sd_cfg;
             app_config_save_nvs();
+            log_active_config();
             return ESP_OK;
         } else {
             ESP_LOGE(TAG, "FATAL: Valid NVS config absent AND SD card config.json is unreadable/missing!");
@@ -295,7 +343,51 @@ esp_err_t app_config_load(void)
         ESP_LOGI(TAG, "SD config file unreadable/absent. Operating on valid NVS configuration.");
     }
 
+    log_active_config();
     return ESP_OK;
+}
+
+/* Копирование файла с fflush + fsync под уже захваченным g_sd_mutex */
+static bool copy_file_synced_locked(const char *src, const char *dst)
+{
+    FILE *in = fopen(src, "rb");
+    if (in == NULL) {
+        ESP_LOGE(TAG, "copy_file_synced: failed to open src '%s': errno=%d", src, errno);
+        return false;
+    }
+
+    FILE *out = fopen(dst, "wb");
+    if (out == NULL) {
+        ESP_LOGE(TAG, "copy_file_synced: failed to open dst '%s': errno=%d", dst, errno);
+        fclose(in);
+        return false;
+    }
+
+    char buf[512];
+    size_t r;
+    bool ok = true;
+    while ((r = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, r, out) != r) {
+            ok = false;
+            break;
+        }
+    }
+    if (ferror(in) != 0) {
+        ok = false;
+    }
+
+    int flush_ret = fflush(out);
+    int fd = fileno(out);
+    int sync_ret = (fd >= 0) ? fsync(fd) : -1;
+    int close_ret = fclose(out);
+    fclose(in);
+
+    if (!ok || flush_ret != 0 || sync_ret != 0 || close_ret != 0) {
+        ESP_LOGE(TAG, "copy_file_synced failed '%s' -> '%s' (errno=%d)", src, dst, errno);
+        unlink(dst);
+        return false;
+    }
+    return true;
 }
 
 esp_err_t app_config_save_json_file_only(const char *json_str)
@@ -369,6 +461,9 @@ esp_err_t app_config_save_json_file_only(const char *json_str)
     if (strcmp(parsed_cfg.webserver_passwd, def_cfg.webserver_passwd) != 0) {
         cJSON_AddStringToObject(filtered, "webpassword", parsed_cfg.webserver_passwd);
     }
+    if (parsed_cfg.min_track_size != def_cfg.min_track_size) {
+        cJSON_AddNumberToObject(filtered, "min_track_size", parsed_cfg.min_track_size);
+    }
 
     char *formatted_json = cJSON_Print(filtered);
     cJSON_Delete(filtered);
@@ -377,60 +472,67 @@ esp_err_t app_config_save_json_file_only(const char *json_str)
         return ESP_ERR_NO_MEM;
     }
 
-    if (g_sd_mutex != NULL) {
-        xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+    if (g_sd_mutex == NULL || !app_sdcard_is_mounted()) {
+        cJSON_free(formatted_json);
+        return ESP_ERR_INVALID_STATE;
     }
 
-    // 1. Создание резервной копии: чтение имеющегося файла и сохранение в .bak
-    FILE *f_old = fopen(CONFIG_FILE_PATH, "r");
-    if (f_old != NULL) {
-        fseek(f_old, 0, SEEK_END);
-        long sz = ftell(f_old);
-        fseek(f_old, 0, SEEK_SET);
-        if (sz > 0 && sz < 16384) {
-            char *old_buf = (char *)malloc(sz + 1);
-            if (old_buf != NULL) {
-                size_t read_bytes = fread(old_buf, 1, sz, f_old);
-                old_buf[read_bytes] = '\0';
-                fclose(f_old);
-                f_old = NULL;
+    size_t json_len = strlen(formatted_json);
+    xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
 
-                FILE *f_bak = fopen(CONFIG_BACKUP_PATH, "w");
-                if (f_bak != NULL) {
-                    fwrite(old_buf, 1, read_bytes, f_bak);
-                    fflush(f_bak);
-                    fclose(f_bak);
-                    ESP_LOGI(TAG, "Backup created successfully at %s", CONFIG_BACKUP_PATH);
-                }
-                free(old_buf);
-            }
-        }
-        if (f_old != NULL) {
-            fclose(f_old);
-        }
-    }
-
-    // 2. Сохранение нового файла конфигурации (только отфильтрованные параметры)
-    FILE *f_new = fopen(CONFIG_FILE_PATH, "w");
-    if (f_new == NULL) {
-        ESP_LOGE(TAG, "Failed to open %s for writing", CONFIG_FILE_PATH);
-        if (g_sd_mutex != NULL) {
-            xSemaphoreGive(g_sd_mutex);
-        }
+    // 1. Атомарная запись во временный файл /sdcard/config.json.tmp с fsync
+    FILE *f_tmp = fopen(CONFIG_TMP_PATH, "w");
+    if (f_tmp == NULL) {
+        ESP_LOGE(TAG, "Failed to open %s for writing: errno=%d", CONFIG_TMP_PATH, errno);
+        xSemaphoreGive(g_sd_mutex);
         cJSON_free(formatted_json);
         return ESP_FAIL;
     }
 
-    fwrite(formatted_json, 1, strlen(formatted_json), f_new);
-    fflush(f_new);
-    fclose(f_new);
+    size_t written = fwrite(formatted_json, 1, json_len, f_tmp);
+    int flush_ret = fflush(f_tmp);
+    int fd = fileno(f_tmp);
+    int sync_ret = (fd >= 0) ? fsync(fd) : -1;
+    int close_ret = fclose(f_tmp);
     cJSON_free(formatted_json);
 
-    if (g_sd_mutex != NULL) {
+    if (written != json_len || flush_ret != 0 || sync_ret != 0 || close_ret != 0) {
+        ESP_LOGE(TAG, "Failed to write/sync %s (written=%zu/%zu, errno=%d)",
+                 CONFIG_TMP_PATH, written, json_len, errno);
+        unlink(CONFIG_TMP_PATH);
         xSemaphoreGive(g_sd_mutex);
+        return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "Configuration saved ONLY to SD file %s", CONFIG_FILE_PATH);
+    // 2. Создаём резервную копию текущего config.json КОПИРОВАНИЕМ (не удаляя рабочий файл!)
+    struct stat st;
+    if (stat(CONFIG_FILE_PATH, &st) == 0) {
+        if (copy_file_synced_locked(CONFIG_FILE_PATH, CONFIG_BAK_TMP_PATH) &&
+            app_sdcard_safe_rename(CONFIG_BAK_TMP_PATH, CONFIG_BACKUP_PATH) == ESP_OK) {
+            ESP_LOGI(TAG, "Backup created successfully at %s", CONFIG_BACKUP_PATH);
+        } else {
+            ESP_LOGW(TAG, "Failed to update backup at %s", CONFIG_BACKUP_PATH);
+            unlink(CONFIG_BAK_TMP_PATH);
+        }
+    }
+
+    // 3. Атомарная замена config.json временным файлом
+    esp_err_t ren_err = app_sdcard_safe_rename(CONFIG_TMP_PATH, CONFIG_FILE_PATH);
+
+    // 4. При сбое коммита проверяем, не исчез ли рабочий config.json, и восстанавливаем из .bak
+    if (ren_err != ESP_OK && stat(CONFIG_FILE_PATH, &st) != 0 && stat(CONFIG_BACKUP_PATH, &st) == 0) {
+        ESP_LOGW(TAG, "Restoring %s from backup %s after rename failure...", CONFIG_FILE_PATH, CONFIG_BACKUP_PATH);
+        copy_file_synced_locked(CONFIG_BACKUP_PATH, CONFIG_FILE_PATH);
+    }
+
+    xSemaphoreGive(g_sd_mutex);
+
+    if (ren_err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to commit %s -> %s", CONFIG_TMP_PATH, CONFIG_FILE_PATH);
+        return ren_err;
+    }
+
+    ESP_LOGI(TAG, "Configuration atomically saved ONLY to SD file %s", CONFIG_FILE_PATH);
     return ESP_OK;
 }
 

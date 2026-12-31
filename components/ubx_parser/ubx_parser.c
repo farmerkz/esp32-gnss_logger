@@ -227,11 +227,9 @@ size_t ubx_build_cfg_nav5(uint8_t *buffer, uint16_t pdop_mask, uint16_t pacc_mas
     uint8_t payload[36] = {0};
 
     uint16_t mask = 0;
-    if (pdop_mask > 0) {
-        mask |= (1 << 2); // pDop bit mask
-    }
-    if (pacc_mask > 0) {
-        mask |= (1 << 3); // pAcc bit mask
+    if (pdop_mask > 0 || pacc_mask > 0) {
+        /* В спецификации u-blox UBX-CFG-NAV5 bit 4 (0x0010, posMask) включает pDop и pAcc */
+        mask |= (1 << 4);
     }
 
     payload[0] = mask & 0xFF;        // applyMask LSB
@@ -239,14 +237,19 @@ size_t ubx_build_cfg_nav5(uint8_t *buffer, uint16_t pdop_mask, uint16_t pacc_mas
     payload[2] = 3;                  // dynModel = Pedestrian (3)
     payload[3] = 3;                  // fixMode = Auto 2D/3D
 
-    // pDop mask (*10)
-    uint16_t pdop_val = pdop_mask * 10;
+    // pDop в UBX-CFG-NAV5 задаётся в масштабе 0.1; pdop_mask в конфиге — целое значение PDOP (напр. 8 -> 80 = 8.0)
+    uint16_t pdop_val = 250; // дефолт u-blox 25.0
+    if (pdop_mask > 0) {
+        uint32_t scaled = (uint32_t)pdop_mask * 10U;
+        pdop_val = (scaled > 65535U) ? 65535U : (uint16_t)scaled;
+    }
     payload[14] = pdop_val & 0xFF;
     payload[15] = (pdop_val >> 8) & 0xFF;
 
-    // pAcc mask (в метрах)
-    payload[18] = pacc_mask & 0xFF;
-    payload[19] = (pacc_mask >> 8) & 0xFF;
+    // pAcc mask в метрах (дефолт u-blox 100 м)
+    uint16_t pacc_val = (pacc_mask > 0) ? pacc_mask : 100;
+    payload[18] = pacc_val & 0xFF;
+    payload[19] = (pacc_val >> 8) & 0xFF;
 
     buffer[0] = UBX_SYNC_CHAR1;
     buffer[1] = UBX_SYNC_CHAR2;

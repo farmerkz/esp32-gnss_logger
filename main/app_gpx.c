@@ -2,20 +2,14 @@
  * @file app_gpx.c
  * @brief Реализация инкрементального сохранения GPX трека и восстановления
  *        незакрытых файлов после отключения питания.
- *
- * Изменения:
- *  P-1: добавлен fsync() после fflush() для гарантированной записи на карту.
- *  P-2: алгоритм ремонта переработан — обратный поиск по символу \n с проверкой
- *       формата каждой строки (</trkpt>); количество итераций ограничено.
- *  P-3: после ftruncate() используется fseek(SEEK_SET, valid_size), а не SEEK_END.
- *  R-2: guard-флаг предотвращает двойной запуск задачи GPX.
- *  R-3/G-1: app_buzzer_play() вызывается ПОСЛЕ освобождения g_sd_mutex.
  */
 
 #include "app_gpx.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -30,16 +24,70 @@ static const char *TAG = "GPX";
 
 static FILE *s_current_gpx_file = NULL;
 static char s_current_gpx_path[256] = {0};
+static volatile bool s_gpx_shutdown = false;
 
-/* Минимальная длина строки <trkpt ...>...</trkpt>\n в байтах (приблизительно) */
-#define GPX_MIN_LINE_LEN 50
+/* Счётчик точек с последнего физического fsync (раз в 30 точек/секунд) */
+#define GPX_FSYNC_INTERVAL 30
+static uint32_t s_gpx_points_since_sync = 0;
+
+/* Дедупликация навигационных эпох по iTOW */
+static bool s_has_logged_itow = false;
+static uint32_t s_last_logged_itow = 0;
+
+#define GPX_REPAIR_CHUNK_SIZE 1024
+#define GPX_REPAIR_OVERLAP    16
+#define GPX_MAX_FILE_SIZE     52428800L
+#define GPX_EPILOGUE          "\n</trkseg>\n</trk>\n</gpx>\n"
+#define GPX_EPILOGUE_COMPACT  "</trkseg>\n</trk>\n</gpx>\n"
+
+/**
+ * @brief Закрывает текущий открытый GPX-файл с записью эпилога, fsync и обнулением дескриптора.
+ *        Должна вызываться под мьютексом g_sd_mutex.
+ */
+static void close_active_gpx_locked(bool write_epilogue)
+{
+    if (s_current_gpx_file == NULL) {
+        return;
+    }
+
+    if (write_epilogue) {
+        if (fprintf(s_current_gpx_file, "%s", GPX_EPILOGUE_COMPACT) < 0) {
+            ESP_LOGW(TAG, "Failed to write GPX epilogue: errno=%d", errno);
+        }
+    }
+
+    if (fflush(s_current_gpx_file) != 0) {
+        ESP_LOGW(TAG, "GPX fflush failed on close: errno=%d", errno);
+    }
+
+    int fd = fileno(s_current_gpx_file);
+    if (fd >= 0 && fsync(fd) != 0) {
+        ESP_LOGW(TAG, "GPX fsync failed on close: errno=%d", errno);
+    }
+
+    if (fclose(s_current_gpx_file) != 0) {
+        ESP_LOGW(TAG, "GPX fclose failed: errno=%d", errno);
+    }
+
+    s_current_gpx_file = NULL;
+    s_gpx_points_since_sync = 0;
+}
+
+void app_gpx_shutdown(void)
+{
+    s_gpx_shutdown = true;
+
+    if (g_sd_mutex != NULL) {
+        xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+        close_active_gpx_locked(true);
+        xSemaphoreGive(g_sd_mutex);
+    }
+}
 
 /**
  * @brief Восстанавливает структуру незакрытого GPX трека.
- *        Алгоритм: обратный поиск по символу \n с проверкой формата каждой строки.
+ *        Использует блочное чтение с конца файла (без побайтового fseek/fgetc).
  *        Должна вызываться только когда мьютекс g_sd_mutex уже захвачен.
- * @param filepath Полный путь к проверяемому файлу.
- * @return esp_err_t Статус выполнения.
  */
 esp_err_t app_gpx_repair_and_close(const char *filepath)
 {
@@ -49,12 +97,15 @@ esp_err_t app_gpx_repair_and_close(const char *filepath)
 
     FILE *f = fopen(filepath, "r+b");
     if (f == NULL) {
-        ESP_LOGE(TAG, "Failed to open GPX file for repair: %s", filepath);
+        ESP_LOGE(TAG, "Failed to open GPX file for repair: %s (errno=%d)", filepath, errno);
         return ESP_ERR_NOT_FOUND;
     }
 
     /* 1. Получаем размер файла */
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return ESP_FAIL;
+    }
     long size = ftell(f);
     if (size <= 0) {
         fclose(f);
@@ -66,125 +117,132 @@ esp_err_t app_gpx_repair_and_close(const char *filepath)
     {
         long check_len = (size < 32) ? size : 32;
         char tail[33] = {0};
-        fseek(f, size - check_len, SEEK_SET);
-        fread(tail, 1, check_len, f);
-        if (strstr(tail, "</gpx>") != NULL) {
-            fclose(f);
-            ESP_LOGI(TAG, "GPX file '%s' is already properly closed", filepath);
-            return ESP_OK;
+        if (fseek(f, size - check_len, SEEK_SET) == 0) {
+            size_t rd = fread(tail, 1, (size_t)check_len, f);
+            tail[rd] = '\0';
+            if (strstr(tail, "</gpx>") != NULL) {
+                fclose(f);
+                ESP_LOGI(TAG, "GPX file '%s' is already properly closed", filepath);
+                return ESP_OK;
+            }
         }
+    }
+
+    char *chunk = (char *)malloc(GPX_REPAIR_CHUNK_SIZE + 1);
+    if (chunk == NULL) {
+        ESP_LOGE(TAG, "Failed to allocate GPX repair chunk buffer");
+        fclose(f);
+        return ESP_ERR_NO_MEM;
     }
 
     int fd = fileno(f);
+    const char *end_tag = "</trkpt>";
+    const size_t tag_len = strlen(end_tag);
 
-    /* 3. Обратный поиск по символу \n с проверкой формата строки.
-     *    Ищем последнюю строку, заканчивающуюся тегом </trkpt>.
-     *    Ограничение: не более (size / GPX_MIN_LINE_LEN + 2) итераций. */
-    long max_iter   = size / GPX_MIN_LINE_LEN + 2;
-    long search_pos = size; /* текущий конец диапазона поиска */
-    long valid_end  = -1;   /* позиция конца (включительно) последней валидной строки */
-    char line_buf[512];
+    /* 3. Блочный поиск последнего вхождения </trkpt> с конца файла */
+    long valid_end = -1;
+    long block_end = size;
 
-    for (long iter = 0; iter < max_iter && search_pos > 0; iter++) {
-        /* Ищем символ \n, двигаясь побайтно от search_pos к началу */
-        long nl_pos  = -1;
-        long scan    = search_pos - 1;
-        while (scan >= 0) {
-            fseek(f, scan, SEEK_SET);
-            int c = fgetc(f);
-            if (c == '\n') {
-                nl_pos = scan;
-                break;
-            }
-            scan--;
-        }
+    while (block_end > 0 && valid_end < 0) {
+        long block_start = (block_end > GPX_REPAIR_CHUNK_SIZE)
+                               ? (block_end - GPX_REPAIR_CHUNK_SIZE)
+                               : 0;
+        size_t to_read = (size_t)(block_end - block_start);
 
-        if (nl_pos < 0) {
-            /* Не нашли \n — начало файла */
+        if (fseek(f, block_start, SEEK_SET) != 0) {
             break;
         }
+        size_t rd = fread(chunk, 1, to_read, f);
+        if (rd == 0) {
+            break;
+        }
+        chunk[rd] = '\0';
 
-        /* Ищем предыдущий \n, чтобы определить начало строки */
-        long prev_nl = -1;
-        for (long s2 = nl_pos - 1; s2 >= 0; s2--) {
-            fseek(f, s2, SEEK_SET);
-            if (fgetc(f) == '\n') {
-                prev_nl = s2;
-                break;
+        if (rd >= tag_len) {
+            for (long i = (long)(rd - tag_len); i >= 0; i--) {
+                if (memcmp(chunk + i, end_tag, tag_len) == 0) {
+                    size_t after = (size_t)i + tag_len;
+                    /* Включаем перевод строки сразу после </trkpt>, если он уже в буфере */
+                    if (after < rd && chunk[after] == '\r') {
+                        after++;
+                    }
+                    if (after < rd && chunk[after] == '\n') {
+                        after++;
+                    }
+                    valid_end = block_start + (long)after;
+                    break;
+                }
             }
         }
 
-        long line_start = prev_nl + 1;
-        long line_len   = nl_pos - line_start; /* длина строки без \n */
-
-        if (line_len > 0 && line_len < (long)(sizeof(line_buf) - 1)) {
-            fseek(f, line_start, SEEK_SET);
-            size_t rd = fread(line_buf, 1, (size_t)line_len, f);
-            line_buf[rd] = '\0';
-
-            /* Проверяем: строка должна заканчиваться тегом </trkpt> */
-            const char *end_tag = "</trkpt>";
-            size_t tag_len = strlen(end_tag);
-            if (rd >= tag_len && memcmp(line_buf + rd - tag_len, end_tag, tag_len) == 0) {
-                /* Нашли корректную последнюю точку — усекаем файл до nl_pos+1 */
-                valid_end = nl_pos + 1;
-                break;
-            }
+        if (block_start == 0) {
+            break;
         }
-
-        /* Строка некорректна — сдвигаем позицию поиска выше */
-        search_pos = nl_pos;
+        long next_end = block_start + GPX_REPAIR_OVERLAP;
+        block_end = (next_end < block_end) ? next_end : block_start;
     }
 
     /* 4. Определяем позицию усечения */
-    long trunc_pos;
+    long trunc_pos = 0;
     if (valid_end > 0) {
         trunc_pos = valid_end;
         ESP_LOGW(TAG, "Truncating GPX '%s' to last valid </trkpt> at byte %ld (was %ld)",
                  filepath, trunc_pos, size);
     } else {
-        /* Корректных точек нет — усекаем до тега <trkseg> (сохраняем заголовок) */
-        long head_read = (size > 1024) ? 1024 : size;
-        char *head_buf = malloc(head_read + 1);
-        trunc_pos = 0;
-        if (head_buf) {
-            fseek(f, 0, SEEK_SET);
-            size_t hr = fread(head_buf, 1, (size_t)head_read, f);
-            head_buf[hr] = '\0';
+        /* Корректных точек нет — проверяем, сохранился ли заголовок <trkseg> */
+        size_t head_read = (size > GPX_REPAIR_CHUNK_SIZE) ? GPX_REPAIR_CHUNK_SIZE : (size_t)size;
+        if (fseek(f, 0, SEEK_SET) == 0) {
+            size_t hr = fread(chunk, 1, head_read, f);
+            chunk[hr] = '\0';
             const char *seg_tag = "<trkseg>";
-            char *seg_ptr = strstr(head_buf, seg_tag);
-            if (seg_ptr) {
-                trunc_pos = (long)(seg_ptr - head_buf) + (long)strlen(seg_tag);
+            char *seg_ptr = strstr(chunk, seg_tag);
+            if (seg_ptr != NULL) {
+                trunc_pos = (long)(seg_ptr - chunk) + (long)strlen(seg_tag);
             }
-            free(head_buf);
         }
+
+        if (trunc_pos == 0) {
+            /* Повреждён даже заголовок — удаляем файл вместо дозаписи эпилога поверх мусора */
+            ESP_LOGW(TAG, "Corrupted GPX header in '%s' — deleting file", filepath);
+            free(chunk);
+            fclose(f);
+            unlink(filepath);
+            return ESP_OK;
+        }
+
         ESP_LOGW(TAG, "No valid trkpt found in GPX '%s'. Keeping header up to byte %ld",
                  filepath, trunc_pos);
     }
 
-    /* 5. Усекаем файл.
-     *    P-3: после ftruncate(fd) синхронизируем позицию FILE через fseek(SEEK_SET),
-     *    а не через fseek(SEEK_END), так как FILE не знает об усечении. */
-    if (trunc_pos > 0 && trunc_pos < size) {
+    free(chunk);
+
+    /* 5. Усекаем файл и синхронизируем позицию FILE через SEEK_SET */
+    if (trunc_pos < size) {
         fflush(f);
-        if (fd >= 0) {
-            ftruncate(fd, trunc_pos);
+        if (fd < 0 || ftruncate(fd, trunc_pos) != 0) {
+            ESP_LOGE(TAG, "ftruncate('%s', %ld) failed: errno=%d", filepath, trunc_pos, errno);
+            fclose(f);
+            return ESP_FAIL;
         }
         fflush(f);
-        fseek(f, trunc_pos, SEEK_SET); /* P-3: SEEK_SET, не SEEK_END */
-    } else if (trunc_pos == 0) {
-        fseek(f, 0, SEEK_END);
+        if (fseek(f, trunc_pos, SEEK_SET) != 0) {
+            ESP_LOGE(TAG, "fseek after ftruncate failed on '%s': errno=%d", filepath, errno);
+            fclose(f);
+            return ESP_FAIL;
+        }
     } else {
         fseek(f, 0, SEEK_END);
     }
 
     /* 6. Дописываем корректный эпилог GPX */
-    fprintf(f, "\n</trkseg>\n</trk>\n</gpx>\n");
+    if (fprintf(f, "%s", GPX_EPILOGUE) < 0 || fflush(f) != 0) {
+        ESP_LOGE(TAG, "Failed to write GPX epilogue to '%s': errno=%d", filepath, errno);
+        fclose(f);
+        return ESP_FAIL;
+    }
 
-    /* P-1: fsync для гарантированной записи на физическую карту */
-    fflush(f);
-    if (fd >= 0) {
-        fsync(fd);
+    if (fd >= 0 && fsync(fd) != 0) {
+        ESP_LOGW(TAG, "fsync failed during GPX repair '%s': errno=%d", filepath, errno);
     }
     fclose(f);
 
@@ -197,113 +255,211 @@ static void app_gpx_task(void *pvParameters)
     ubx_nav_pvt_t pvt;
     char date_str[32];
     char time_str[32];
+    uint32_t total_points_in_file = 0;
+    uint32_t skipped_no_fix = 0;
+    uint32_t skipped_dup_itow = 0;
+    uint32_t io_errors = 0;
+    long last_file_size = -1;
+    TickType_t last_stat_tick = xTaskGetTickCount();
+
+    ESP_LOGI(TAG, "GPX task started");
 
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(1000)); /* Запись раз в секунду при валидном фиксе */
+        vTaskDelay(pdMS_TO_TICKS(500));
 
-        if (app_gnss_get_latest_pvt(&pvt) && app_gnss_is_fix_valid()) {
-            snprintf(date_str, sizeof(date_str), "%04d-%02d-%02d", pvt.year, pvt.month, pvt.day);
-            snprintf(time_str, sizeof(time_str), "%02d%02d%02d", pvt.hour, pvt.min, pvt.sec);
+        TickType_t now_tick = xTaskGetTickCount();
+        if ((now_tick - last_stat_tick) >= pdMS_TO_TICKS(60000)) {
+            last_stat_tick = now_tick;
+            const char *active_name = (s_current_gpx_file != NULL) ? s_current_gpx_path : "none";
+            ESP_LOGI(TAG, "GPX 60s: file='%s', pts=%lu, size=%ld B, no_fix=%lu, dup_itow=%lu, io_err=%lu",
+                     active_name, (unsigned long)total_points_in_file, last_file_size,
+                     (unsigned long)skipped_no_fix, (unsigned long)skipped_dup_itow,
+                     (unsigned long)io_errors);
+            skipped_no_fix = 0;
+            skipped_dup_itow = 0;
+            io_errors = 0;
+        }
 
-            /* Флаг: воспроизвести FILE_ROTATE ПОСЛЕ освобождения мьютекса (R-3/G-1) */
-            bool play_rotate = false;
+        if (s_gpx_shutdown) {
+            continue;
+        }
 
-            xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+        if (!app_gnss_get_valid_pvt(&pvt, 5000)) {
+            skipped_no_fix++;
+            continue;
+        }
 
-            /* Если файл не открыт — создаём новый трек в папке gps.wk */
-            if (s_current_gpx_file == NULL) {
-                snprintf(s_current_gpx_path, sizeof(s_current_gpx_path),
-                         "%s/gps-%s_%s.gpx", DIR_GPS_WK, date_str, time_str);
+        /* Дедупликация по iTOW: не пишем одну и ту же эпоху дважды */
+        if (s_has_logged_itow && pvt.iTOW == s_last_logged_itow) {
+            skipped_dup_itow++;
+            continue;
+        }
 
-                s_current_gpx_file = fopen(s_current_gpx_path, "w");
-                if (s_current_gpx_file != NULL) {
-                    fprintf(s_current_gpx_file,
-                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                            "<gpx version=\"1.0\" creator=\"ESP32 GNSS Logger\" xmlns=\"http://www.topografix.com/GPX/1/0\">\n"
-                            "<name>GPS-%s</name>\n"
-                            "<trk><name>TRK-%sT%02d:%02d:%02d-%s</name>\n<trkseg>\n",
-                            date_str, date_str, pvt.hour, pvt.min, pvt.sec, g_app_config.module_id);
-                    /* P-1: fsync после заголовка */
-                    fflush(s_current_gpx_file);
-                    fsync(fileno(s_current_gpx_file));
+        if (g_sd_mutex == NULL || !app_sdcard_is_mounted()) {
+            continue;
+        }
+
+        snprintf(date_str, sizeof(date_str), "%04d-%02d-%02d", pvt.year, pvt.month, pvt.day);
+        snprintf(time_str, sizeof(time_str), "%02d%02d%02d", pvt.hour, pvt.min, pvt.sec);
+
+        bool play_rotate = false;
+
+        xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+
+        if (s_gpx_shutdown || !app_sdcard_is_mounted()) {
+            xSemaphoreGive(g_sd_mutex);
+            continue;
+        }
+
+        /* Если файл не открыт — создаём новый трек в папке gps.wk (без перезаписи существующего) */
+        if (s_current_gpx_file == NULL) {
+            snprintf(s_current_gpx_path, sizeof(s_current_gpx_path),
+                     "%s/gps-%s_%s.gpx", DIR_GPS_WK, date_str, time_str);
+            struct stat st;
+            if (stat(s_current_gpx_path, &st) == 0) {
+                for (unsigned suffix = 1; suffix <= 99; suffix++) {
+                    snprintf(s_current_gpx_path, sizeof(s_current_gpx_path),
+                             "%s/gps-%s_%s_%u.gpx", DIR_GPS_WK, date_str, time_str, suffix);
+                    if (stat(s_current_gpx_path, &st) != 0) {
+                        break;
+                    }
+                }
+            }
+
+            s_current_gpx_file = fopen(s_current_gpx_path, "w");
+            if (s_current_gpx_file != NULL) {
+                int hdr_ret = fprintf(s_current_gpx_file,
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                        "<gpx version=\"1.0\" creator=\"ESP32 GNSS Logger\" xmlns=\"http://www.topografix.com/GPX/1/0\">\n"
+                        "<name>GPS-%s</name>\n"
+                        "<trk><name>TRK-%sT%02d:%02d:%02d-%s</name>\n<trkseg>\n",
+                        date_str, date_str, pvt.hour, pvt.min, pvt.sec, g_app_config.module_id);
+                int fd = fileno(s_current_gpx_file);
+                int flush_rc = fflush(s_current_gpx_file);
+                int fsync_rc = (fd >= 0) ? fsync(fd) : -1;
+                if (hdr_ret <= 0 || flush_rc != 0 || (fd >= 0 && fsync_rc != 0)) {
+                    io_errors++;
+                    ESP_LOGE(TAG, "Failed to write GPX header to '%s': hdr_ret=%d, flush=%d, fsync=%d, errno=%d",
+                             s_current_gpx_path, hdr_ret, flush_rc, fsync_rc, errno);
+                    fclose(s_current_gpx_file);
+                    unlink(s_current_gpx_path);
+                    s_current_gpx_file = NULL;
+                    last_file_size = -1;
+                } else {
+                    s_gpx_points_since_sync = 0;
+                    total_points_in_file = 0;
+                    last_file_size = ftell(s_current_gpx_file);
                     ESP_LOGI(TAG, "Created new GPX file: %s", s_current_gpx_path);
-                    /* R-3/G-1: звук после освобождения мьютекса */
                     play_rotate = true;
                 }
+            } else {
+                io_errors++;
+                ESP_LOGE(TAG, "Failed to open new GPX file '%s': errno=%d",
+                         s_current_gpx_path, errno);
             }
+        }
 
-            if (s_current_gpx_file != NULL) {
-                double lat    = pvt.lat     * 1e-7;
-                double lon    = pvt.lon     * 1e-7;
-                double height = pvt.height  * 1e-3;
-                double speed  = pvt.gSpeed  * 1e-3;
-                double course = pvt.headMot * 1e-5;
-                double pdop   = pvt.pDOP    * 0.01;
-                double hmsl   = pvt.hMSL    * 1e-3;
-                double hacc   = pvt.hAcc    * 1e-3;
-                double vacc   = pvt.vAcc    * 1e-3;
+        if (s_current_gpx_file != NULL) {
+            double lat    = pvt.lat     * 1e-7;
+            double lon    = pvt.lon     * 1e-7;
+            double height = pvt.height  * 1e-3;
+            double speed  = pvt.gSpeed  * 1e-3;
+            double course = pvt.headMot * 1e-5;
+            double pdop   = pvt.pDOP    * 0.01;
+            double hmsl   = pvt.hMSL    * 1e-3;
+            double hacc   = pvt.hAcc    * 1e-3;
+            double vacc   = pvt.vAcc    * 1e-3;
 
-                fprintf(s_current_gpx_file,
-                        "<trkpt lat=\"%.7f\" lon=\"%.7f\">"
-                        "<time>%04d-%02d-%02dT%02d:%02d:%02dZ</time>"
-                        "<ele>%.2f</ele>"
-                        "<speed>%.2f</speed>"
-                        "<course>%.2f</course>"
-                        "<sat>%d</sat>"
-                        "<pdop>%.2f</pdop>"
-                        "<hmsl>%.2f</hmsl>"
-                        "<fix>3d</fix>"
-                        "<hacc>%.2f</hacc>"
-                        "<vacc>%.2f</vacc>"
-                        "<extensions><heap>%lu</heap></extensions>"
-                        "</trkpt>\n",
-                        lat, lon,
-                        pvt.year, pvt.month, pvt.day, pvt.hour, pvt.min, pvt.sec,
-                        height, speed, course, pvt.numSV, pdop, hmsl, hacc, vacc,
-                        (unsigned long)esp_get_free_internal_heap_size());
+            int wr_ret = fprintf(s_current_gpx_file,
+                    "<trkpt lat=\"%.7f\" lon=\"%.7f\">"
+                    "<time>%04d-%02d-%02dT%02d:%02d:%02dZ</time>"
+                    "<ele>%.2f</ele>"
+                    "<speed>%.2f</speed>"
+                    "<course>%.2f</course>"
+                    "<sat>%d</sat>"
+                    "<pdop>%.2f</pdop>"
+                    "<hmsl>%.2f</hmsl>"
+                    "<fix>3d</fix>"
+                    "<hacc>%.2f</hacc>"
+                    "<vacc>%.2f</vacc>"
+                    "<extensions><heap>%lu</heap></extensions>"
+                    "</trkpt>\n",
+                    lat, lon,
+                    pvt.year, pvt.month, pvt.day, pvt.hour, pvt.min, pvt.sec,
+                    height, speed, course, pvt.numSV, pdop, hmsl, hacc, vacc,
+                    (unsigned long)esp_get_free_internal_heap_size());
 
-                /* P-1: fflush + fsync — принудительная запись на физическую карту */
-                fflush(s_current_gpx_file);
-                fsync(fileno(s_current_gpx_file));
-                ESP_LOGD(TAG, "Written GPX point at lat=%.7f, lon=%.7f", lat, lon);
-
-                /* Ротация при превышении 50 МБ */
-                fseek(s_current_gpx_file, 0, SEEK_END);
-                long current_size = ftell(s_current_gpx_file);
-                if (current_size >= 52428800) {
-                    fclose(s_current_gpx_file);
-                    s_current_gpx_file = NULL;
-
-                    app_gpx_repair_and_close(s_current_gpx_path);
-
-                    char ready_path[256];
-                    snprintf(ready_path, sizeof(ready_path), "%s/gps-%s_%s.gpx",
-                             DIR_GPS_RD, date_str, time_str);
-                    rename(s_current_gpx_path, ready_path);
-                    ESP_LOGI(TAG, "GPX file reached 50MB. Rotated to ready: %s", ready_path);
-                    play_rotate = true; /* R-3 */
+            bool io_ok = (wr_ret > 0) && (fflush(s_current_gpx_file) == 0);
+            if (io_ok) {
+                s_gpx_points_since_sync++;
+                /* Физическая синхронизация FAT и сектора данных раз в 30 точек/секунд */
+                if (s_gpx_points_since_sync >= GPX_FSYNC_INTERVAL) {
+                    int fd = fileno(s_current_gpx_file);
+                    if (fd >= 0 && fsync(fd) != 0) {
+                        io_ok = false;
+                    } else {
+                        s_gpx_points_since_sync = 0;
+                    }
                 }
             }
 
-            xSemaphoreGive(g_sd_mutex);
+            if (!io_ok) {
+                io_errors++;
+                ESP_LOGE(TAG, "GPX write/sync error on '%s': errno=%d. Closing file for recovery.",
+                         s_current_gpx_path, errno);
+                fclose(s_current_gpx_file);
+                s_current_gpx_file = NULL;
+                s_gpx_points_since_sync = 0;
+                total_points_in_file = 0;
+                last_file_size = -1;
+            } else {
+                s_has_logged_itow = true;
+                s_last_logged_itow = pvt.iTOW;
+                total_points_in_file++;
+                ESP_LOGD(TAG, "Written GPX point at lat=%.7f, lon=%.7f", lat, lon);
 
-            /* R-3/G-1: воспроизводим звук ПОСЛЕ освобождения g_sd_mutex */
-            if (play_rotate) {
-                app_buzzer_play(APP_BUZZER_FILE_ROTATE);
+                /* Ротация при превышении 50 МБ без повторного открытия файла */
+                long current_size = ftell(s_current_gpx_file);
+                last_file_size = current_size;
+                if (current_size >= GPX_MAX_FILE_SIZE) {
+                    close_active_gpx_locked(true);
+                    total_points_in_file = 0;
+                    last_file_size = -1;
+
+                    const char *base = strrchr(s_current_gpx_path, '/');
+                    base = (base != NULL) ? (base + 1) : s_current_gpx_path;
+
+                    char ready_path[300];
+                    snprintf(ready_path, sizeof(ready_path), "%s/%s", DIR_GPS_RD, base);
+                    if (app_sdcard_safe_rename(s_current_gpx_path, ready_path) == ESP_OK) {
+                        ESP_LOGI(TAG, "GPX file reached 50MB. Rotated to ready: %s", ready_path);
+                        play_rotate = true;
+                    } else {
+                        ESP_LOGE(TAG, "Failed to rotate GPX file '%s' -> '%s'",
+                                 s_current_gpx_path, ready_path);
+                    }
+                }
             }
+        }
+
+        xSemaphoreGive(g_sd_mutex);
+
+        /* Воспроизводим звук ПОСЛЕ освобождения g_sd_mutex */
+        if (play_rotate) {
+            app_buzzer_play(APP_BUZZER_FILE_ROTATE);
         }
     }
 }
 
 esp_err_t app_gpx_init(void)
 {
-    /* R-2: guard-флаг предотвращает двойной запуск задачи */
     static bool s_initialized = false;
     if (s_initialized) {
         ESP_LOGW(TAG, "app_gpx_init() called more than once — ignored");
         return ESP_OK;
     }
     s_initialized = true;
+    s_gpx_shutdown = false;
 
     xTaskCreatePinnedToCore(app_gpx_task, "gpx_task", 4096, NULL, 4, NULL, 1);
     return ESP_OK;

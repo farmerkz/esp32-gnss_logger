@@ -44,9 +44,45 @@ esp_err_t app_sdcard_init(void);
 esp_err_t app_sdcard_ensure_dir(const char *path);
 
 /**
+ * @brief Проверка, смонтирована ли SD-карта в данный момент.
+ * @return true если файловая система SD-карты смонтирована и доступна.
+ */
+bool app_sdcard_is_mounted(void);
+
+/**
+ * @brief Безопасное размонтирование SD-карты и освобождение шины SPI.
+ * @return esp_err_t ESP_OK при успехе.
+ */
+esp_err_t app_sdcard_unmount(void);
+
+/**
+ * @brief Безопасное переименование файла в FatFs (удаляет целевой файл перед rename).
+ * @note Должна вызываться только при уже захваченном мьютексе g_sd_mutex.
+ * @param src Исходный путь.
+ * @param dst Целевой путь.
+ * @return esp_err_t ESP_OK при успехе.
+ */
+esp_err_t app_sdcard_safe_rename(const char *src, const char *dst);
+
+/**
  * @brief Проверка рабочих каталогов .wk и перемещение оставшихся файлов в .rd при старте.
  */
 void app_sdcard_cleanup_work_dirs(void);
+
+/**
+ * @brief Вывод в лог сводного количества файлов в каталогах gps/wifi (.wk/.rd/.sd).
+ */
+void app_sdcard_log_dir_summary(void);
+
+/**
+ * @brief Подготовка системы к безопасной перезагрузке (остановка записи, сброс буферов, размонтирование SD).
+ */
+void app_system_prepare_reboot(void);
+
+/**
+ * @brief Безопасная перезагрузка устройства с предварительным закрытием файлов и размонтированием SD.
+ */
+void app_system_safe_reboot(void);
 
 #ifdef __cplusplus
 }
