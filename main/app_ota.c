@@ -89,12 +89,15 @@ esp_err_t app_ota_init(void)
 
 esp_err_t app_ota_check_and_update(void)
 {
+    if (g_sd_mutex == NULL || !app_sdcard_is_mounted()) {
+        return ESP_OK; // SD-карта недоступна, пропускаем проверку обновления
+    }
+
     const char *ota_paths[] = { OTA_FIRMWARE_PATH_1, OTA_FIRMWARE_PATH_2 };
     const char *target_path = NULL;
     FILE *f = NULL;
 
     for (size_t i = 0; i < sizeof(ota_paths) / sizeof(ota_paths[0]); i++) {
-        /* M-3: fopen выполняем под g_sd_mutex, так как syslog_task уже запущена */
         xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
         f = fopen(ota_paths[i], "rb");
         xSemaphoreGive(g_sd_mutex);
@@ -110,31 +113,46 @@ esp_err_t app_ota_check_and_update(void)
 
     ESP_LOGI(TAG, "Found firmware update file '%s'! Starting OTA...", target_path);
 
-    fseek(f, 0, SEEK_END);
-    long fsize = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    long fsize = -1;
+    uint8_t magic = 0;
+    size_t magic_rd = 0;
+
+    /* Чтение размера и magic byte строго под g_sd_mutex */
+    xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+    if (fseek(f, 0, SEEK_END) == 0) {
+        fsize = ftell(f);
+        if (fsize > 0 && fseek(f, 0, SEEK_SET) == 0) {
+            magic_rd = fread(&magic, 1, 1, f);
+            fseek(f, 0, SEEK_SET);
+        }
+    }
+    xSemaphoreGive(g_sd_mutex);
 
     if (fsize <= 0) {
-        ESP_LOGE(TAG, "Firmware update file is empty!");
+        ESP_LOGE(TAG, "Firmware update file is empty or unreadable!");
+        xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
         fclose(f);
+        xSemaphoreGive(g_sd_mutex);
         app_ota_save_status(APP_OTA_SRC_SD, false, false, false, "Пустой файл обновления");
         return ESP_ERR_INVALID_SIZE;
     }
 
     // Предварительная проверка заголовка ESP32 бинарника (первый байт должен быть magic 0xE9)
-    uint8_t magic = 0;
-    if (fread(&magic, 1, 1, f) != 1 || magic != 0xE9) {
+    if (magic_rd != 1 || magic != 0xE9) {
         ESP_LOGE(TAG, "Invalid firmware image header (magic byte 0x%02X != 0xE9)!", magic);
+        xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
         fclose(f);
+        xSemaphoreGive(g_sd_mutex);
         app_ota_save_status(APP_OTA_SRC_SD, false, false, false, "Неверный заголовок файла (0xE9)");
         return ESP_ERR_INVALID_RESPONSE;
     }
-    fseek(f, 0, SEEK_SET); // Возвращаемся в начало файла
 
     const esp_partition_t *update_partition = esp_ota_get_next_update_partition(NULL);
     if (update_partition == NULL) {
         ESP_LOGE(TAG, "Failed to find valid OTA update partition!");
+        xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
         fclose(f);
+        xSemaphoreGive(g_sd_mutex);
         app_ota_save_status(APP_OTA_SRC_SD, false, false, false, "Раздел OTA не найден");
         return ESP_ERR_NOT_FOUND;
     }
@@ -143,7 +161,9 @@ esp_err_t app_ota_check_and_update(void)
     esp_err_t err = esp_ota_begin(update_partition, (size_t)fsize, &ota_handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
+        xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
         fclose(f);
+        xSemaphoreGive(g_sd_mutex);
         app_ota_save_status(APP_OTA_SRC_SD, false, false, false, "Ошибка esp_ota_begin");
         return err;
     }
@@ -152,8 +172,21 @@ esp_err_t app_ota_check_and_update(void)
     size_t r = 0;
     size_t written_total = 0;
     bool write_failed = false;
+    bool file_read_error = false;
 
-    while ((r = fread(buf, 1, sizeof(buf), f)) > 0) {
+    while (true) {
+        /* Мьютекс захватывается только на чтение с SD и отпускается перед esp_ota_write() */
+        xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+        r = fread(buf, 1, sizeof(buf), f);
+        if (r == 0) {
+            file_read_error = (ferror(f) != 0);
+        }
+        xSemaphoreGive(g_sd_mutex);
+
+        if (r == 0) {
+            break;
+        }
+
         err = esp_ota_write(ota_handle, buf, r);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "esp_ota_write error: %s", esp_err_to_name(err));
@@ -163,8 +196,10 @@ esp_err_t app_ota_check_and_update(void)
         written_total += r;
     }
 
-    bool file_read_error = ferror(f);
     xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+    if (!file_read_error && ferror(f) != 0) {
+        file_read_error = true;
+    }
     fclose(f);
     xSemaphoreGive(g_sd_mutex);
 
@@ -172,7 +207,7 @@ esp_err_t app_ota_check_and_update(void)
     if (write_failed || file_read_error || written_total != (size_t)fsize) {
         ESP_LOGE(TAG, "OTA update aborted! Read error: %d, written: %zu/%ld",
                  file_read_error, written_total, fsize);
-        esp_ota_end(ota_handle);
+        esp_ota_abort(ota_handle);
         app_ota_save_status(APP_OTA_SRC_SD, false, false, false, "Сбой чтения SD / записи в Flash");
         app_buzzer_play(APP_BUZZER_FATAL);
         return ESP_FAIL;
@@ -199,13 +234,15 @@ esp_err_t app_ota_check_and_update(void)
 
     // Удаляем файл обновления после успешной прошивки
     xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
-    unlink(target_path);
+    if (unlink(target_path) != 0) {
+        ESP_LOGW(TAG, "Failed to remove OTA file '%s'", target_path);
+    }
     xSemaphoreGive(g_sd_mutex);
     ESP_LOGI(TAG, "Firmware successfully updated from SD ('%s')! Total bytes: %zu. Rebooting...", target_path, written_total);
 
     app_buzzer_play(APP_BUZZER_FTP_SUCCESS);
     vTaskDelay(pdMS_TO_TICKS(1000));
-    esp_restart();
+    app_system_safe_reboot();
 
     return ESP_OK;
 }
@@ -241,9 +278,11 @@ void app_ota_mark_invalid_and_reboot(void)
             ESP_LOGE(TAG, "Fatal startup error on pending firmware! Rolling back to previous version...");
             app_buzzer_play(APP_BUZZER_FATAL);
             vTaskDelay(pdMS_TO_TICKS(1000));
+            app_system_prepare_reboot();
             esp_ota_mark_app_invalid_rollback_and_reboot();
         }
     }
     // Если прошивка уже была проверена раньше или нет другой прошивки, делаем обычную перезагрузку
+    app_system_prepare_reboot();
     esp_restart();
 }

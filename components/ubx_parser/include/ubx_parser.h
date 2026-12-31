@@ -194,7 +194,7 @@ size_t ubx_build_cfg_prt_baud(uint8_t *buffer, uint32_t baudrate);
 /**
  * @brief Формирование пакета UBX-CFG-NAV5 для настройки масок PDOP и PACC.
  * @param buffer Выходной буфер (размер не менее 44 байт).
- * @param pdop_mask Маска PDOP (0 - не менять, иначе значение * 10).
+ * @param pdop_mask Маска PDOP (0 - не менять, иначе целое значение PDOP; в пакете умножается на 10, напр. 8 -> 80 = 8.0).
  * @param pacc_mask Маска Position Accuracy в метрах (0 - не менять).
  * @return Размер сформированного пакета в байтах.
  */

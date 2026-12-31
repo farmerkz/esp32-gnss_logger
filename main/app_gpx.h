@@ -28,6 +28,11 @@ esp_err_t app_gpx_init(void);
  */
 esp_err_t app_gpx_repair_and_close(const char *filepath);
 
+/**
+ * @brief Остановка задачи записи GPX, дозапись закрывающих тегов, fsync и закрытие файла.
+ */
+void app_gpx_shutdown(void);
+
 #ifdef __cplusplus
 }
 #endif
