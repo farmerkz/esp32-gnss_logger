@@ -1,3 +1,16 @@
+# [1.2.0](https://github.com/farmerkz/esp32-gnss_logger/compare/v1.1.1...v1.2.0) (2026-12-31)
+
+
+### Bug Fixes
+
+* устранить гонки SD/Wi-Fi/GNSS и ошибки в модулях прошивки ([1c73689](https://github.com/farmerkz/esp32-gnss_logger/commit/1c73689c8faea2c660ad7501b3517b740eb94e65))
+
+
+### Features
+
+* **logging:** добавить syslog RFC 5424, выгрузку логов и исправить UBX-CFG-NAV5 и SD-безопасность ([b2e5c58](https://github.com/farmerkz/esp32-gnss_logger/commit/b2e5c58de64802a47e583b21924b1370c77b7957))
+* **wigle:** добавить периодический fsync каждые 64 строки CSV ([1209683](https://github.com/farmerkz/esp32-gnss_logger/commit/1209683f67fd66d09c201e2ea7c78c6ecbee846f))
+
 # [1.2.0-beta.2](https://github.com/farmerkz/esp32-gnss_logger/compare/v1.2.0-beta.1...v1.2.0-beta.2) (2026-12-31)
 
 
