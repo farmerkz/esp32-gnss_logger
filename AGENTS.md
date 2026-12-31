@@ -50,15 +50,15 @@ esp32-gnss_logger/
 ├── main/                           # Main firmware component
 │   ├── main.c                      # app_main() entry point, subsystem initialization
 │   ├── app_config.h / .c           # /sdcard/config.json reader (cJSON) and NVS fallback
-│   ├── app_sdcard.h / .c           # VFS FAT SPI SD, (.wk/.rd) folder layout, g_sd_mutex
+│   ├── app_sdcard.h / .c           # VFS FAT SPI SD, (.wk/.rd) folder layout, g_sd_mutex, dir summary
 │   ├── app_gnss.h / .c             # UART baud auto-detection, UBX config, and UTC time
 │   ├── app_gpx.h / .c              # Incremental GPX writer and truncated-tag auto-repair
 │   ├── app_wigle.h / .c            # Wi-Fi scanning and Wigle CSV v1.4 writer
 │   ├── app_wifi.h / .c             # Wi-Fi Station driver management
 │   ├── app_ftp.h / .c              # BSD-socket FTP client uploading closed files from .rd
 │   ├── app_ota.h / .c              # Firmware OTA from SD/Web (esp_ota_ops + Rollback)
-│   ├── app_log_buffer.h / .c       # DRAM ring log buffer and flush to /sdcard/syslog.txt
-│   ├── app_webserver.h / .c        # HTTP web server for diagnostics, settings, and OTA (Basic Auth)
+│   ├── app_log_buffer.h / .c       # 24 KB DRAM ring log buffer (RFC 5424) and /sdcard/syslog.txt flush/download rotation
+│   ├── app_webserver.h / .c        # HTTP web server for diagnostics, settings, syslog download, and OTA (Basic Auth)
 │   └── app_buzzer.h / .c           # LEDC-based buzzer signaling driver
 └── components/
     └── ubx_parser/                 # Streaming FSM parser and generator for u-blox UBX packets
@@ -79,13 +79,13 @@ esp32-gnss_logger/
    - Because FatFs `f_rename()` fails with `EEXIST` when the destination exists, use `app_sdcard_safe_rename()` (under `g_sd_mutex`) for moving files across `.wk`/`.rd`/`.sd`, syslog rotation, and atomic `config.json.tmp` commits.
    - Active writes go only to `/sdcard/gps.wk` and `/sdcard/wifi.wk`. Upon closing and rotation, files move to `/sdcard/gps.rd` and `/sdcard/wifi.rd`.
    - The FTP client (`app_ftp.c`) reads and uploads **exclusively from `.rd` directories**, preventing corruption of open files.
-   - Any software reboot or OTA rollback must call `app_system_safe_reboot()` (or `app_system_prepare_reboot()` before rollback) to stop writers, flush/`fsync`/close active files, and unmount the SD card before resetting.
+   - Any software reboot or OTA rollback must call `app_system_safe_reboot()` (or `app_system_prepare_reboot()` before rollback) to stop writers and `app_ftp` (`app_ftp_shutdown()`), flush/`fsync`/close active files, and unmount the SD card before resetting.
 4. **GPX & CSV Power-Loss Self-Recovery (`app_gpx_repair_and_close`, `app_wigle_repair_csv`)**:
    - Each GPX `<trkpt>` is flushed via `fflush()` every 1 s and synced to physical media via `fsync()` every 30 points (plus header, rotation, and shutdown). Wigle CSV calls `fsync()` every 64 lines and sanitizes SSID values against CSV delimiters/control chars.
    - Repair functions scan backwards in 1024-byte blocks (no byte-by-byte `fseek`/`fgetc`), call `ftruncate()` at most once after finding a valid boundary, delete GPX files with corrupted headers, and close with `fsync()`.
 5. **Deterministic GNSS Initialization & Atomic Fix Queries (`app_gnss.c`)**:
    - Auto-baud cycle `[115200, 9600, 38400, 57600, 19200]` detecting binary `UBX` packets and valid NMEA talker sentences (`$GP`/`$GN`/`$GL`/`$GA`/`$BD` terminated with CR/LF).
-   - Always send `UBX-CFG-PRT` (switch to `115200` baud and `outProtoMask = 0x0001` UBX-only) and verify a UBX response, then `UBX-CFG-MSG` to enable `NAV-PVT` and `NAV-DOP`, `UBX-CFG-NAV5` (`applyMask = 0x0010` for `pDop`/`pAcc` without double `*10`), followed by `ubx_parser_init()`.
+   - Always send `UBX-CFG-PRT` (switch to `115200` baud and `outProtoMask = 0x0001` UBX-only) and verify a UBX response, then `UBX-CFG-MSG` to enable `NAV-PVT` and `NAV-DOP`, `UBX-CFG-NAV5` (`applyMask = 0x0010`, `pDop = pdop_mask * 10` clamped to `uint16_t`, `pAcc = pacc_mask` in meters), followed by `ubx_parser_init()`.
    - Consumers must use `app_gnss_get_valid_pvt(&pvt, max_age_ms)` (single mutex lock + freshness check) and deduplicate GPX points by `iTOW`. System clock stores true UTC with POSIX `TZ` and resyncs hourly.
 6. **Network Synchronization (FSM)**:
    - `app_wigle` is the single source of truth for home Wi-Fi visibility.

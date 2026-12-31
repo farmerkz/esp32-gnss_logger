@@ -70,6 +70,11 @@ esp_err_t app_sdcard_safe_rename(const char *src, const char *dst);
 void app_sdcard_cleanup_work_dirs(void);
 
 /**
+ * @brief Вывод в лог сводного количества файлов в каталогах gps/wifi (.wk/.rd/.sd).
+ */
+void app_sdcard_log_dir_summary(void);
+
+/**
  * @brief Подготовка системы к безопасной перезагрузке (остановка записи, сброс буферов, размонтирование SD).
  */
 void app_system_prepare_reboot(void);

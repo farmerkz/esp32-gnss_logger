@@ -34,7 +34,7 @@ typedef struct {
     bool     ftp_beep;           // Флаг воспроизведения звукового сигнала после FTP
     char     module_id[8];       // Идентификатор устройства (добавляется к именам файлов)
     uint16_t pacc_mask;          // Маска Position Accuracy для GNSS (в метрах)
-    uint16_t pdop_mask;          // Маска PDOP для GNSS (*10)
+    uint16_t pdop_mask;          // Маска PDOP для GNSS (целое значение, при отправке умножается на 10; напр. 8 -> 8.0)
     int8_t   timezone_offset;    // Смещение системного времени в часах от UTC (по умолчанию 5 = UTC+5)
     bool     webserver_enable;   // Флаг разрешения работы веб-сервера (по умолчанию false)
     char     webserver_user[32]; // Имя пользователя для веб-сервера

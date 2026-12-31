@@ -35,6 +35,9 @@
 
 static const char *TAG = "FTP";
 
+static volatile bool s_ftp_shutdown = false;
+static volatile bool s_ftp_busy = false;
+
 /* =========================================================================
  * Вспомогательные функции FTP протокола
  * ========================================================================= */
@@ -201,7 +204,7 @@ static bool parse_pasv_response(const char *resp, char *ip_out, int *port_out)
  */
 static bool app_ftp_send_file(const char *local_path, const char *remote_filename)
 {
-    if (g_sd_mutex == NULL || !app_sdcard_is_mounted()) {
+    if (s_ftp_shutdown || g_sd_mutex == NULL || !app_sdcard_is_mounted()) {
         return false;
     }
 
@@ -211,11 +214,16 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
         return false;
     }
 
+    s_ftp_busy = true;
     int ctrl_sock = -1;
     int data_sock = -1;
     FILE *f = NULL;
     bool send_ok = false;
     int code = -1;
+
+    ESP_LOGI(TAG, "FTP: Connecting to %s:%u for '%s' -> '%s'",
+             g_app_config.ftp_address, (unsigned)g_app_config.ftp_port,
+             local_path, remote_filename);
 
     /* ----------------------------------------------------------------
      * Шаг 1: Резолвинг хоста (IP или DNS) и подключение управляющего сокета
@@ -264,7 +272,7 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
         ESP_LOGE(TAG, "FTP greeting failed, code=%d, resp='%.120s'", code, ctx->buf);
         goto cleanup;
     }
-    ESP_LOGD(TAG, "FTP server greeting: %.80s", ctx->buf);
+    ESP_LOGI(TAG, "FTP: Greeting 220 received");
 
     /* ----------------------------------------------------------------
      * Шаг 3: Аутентификация USER / PASS
@@ -284,6 +292,7 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
                  code, ctx->buf);
         goto cleanup;
     }
+    ESP_LOGI(TAG, "FTP: Logged in (220/230)");
 
     /* ----------------------------------------------------------------
      * Шаг 4: Бинарный режим TYPE I
@@ -308,7 +317,7 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
         ESP_LOGE(TAG, "PASV parse failed, resp='%.80s'", ctx->buf);
         goto cleanup;
     }
-    ESP_LOGD(TAG, "PASV data channel: %s:%d", data_ip, data_port);
+    ESP_LOGI(TAG, "FTP: PASV %s:%d", data_ip, data_port);
 
     data_sock = socket(AF_INET, SOCK_STREAM, 0);
     if (data_sock < 0) {
@@ -361,13 +370,13 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
                  ctx->partial_name, code, ctx->buf);
         goto cleanup;
     }
-    ESP_LOGD(TAG, "STOR '%s' accepted (code=%d), sending data...", ctx->partial_name, code);
+    ESP_LOGI(TAG, "FTP: STOR '%s' accepted (%d)", ctx->partial_name, code);
 
     /* ----------------------------------------------------------------
      * Шаг 7: Открытие файла и чтение чанками строго под g_sd_mutex
      * ---------------------------------------------------------------- */
     xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
-    if (app_sdcard_is_mounted()) {
+    if (!s_ftp_shutdown && app_sdcard_is_mounted()) {
         f = fopen(local_path, "rb");
     }
     xSemaphoreGive(g_sd_mutex);
@@ -379,17 +388,29 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
 
     ESP_LOGI(TAG, "FTP: Opened file '%s' for uploading", local_path);
     send_ok = true;
+    size_t total_bytes_sent = 0;
 
     while (true) {
         size_t r = 0;
         bool read_err = false;
+        bool aborted = false;
 
         xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
-        r = fread(ctx->file_buf, 1, sizeof(ctx->file_buf), f);
-        if (r == 0) {
-            read_err = (ferror(f) != 0);
+        if (s_ftp_shutdown || !app_sdcard_is_mounted()) {
+            aborted = true;
+        } else {
+            r = fread(ctx->file_buf, 1, sizeof(ctx->file_buf), f);
+            if (r == 0) {
+                read_err = (ferror(f) != 0);
+            }
         }
         xSemaphoreGive(g_sd_mutex);
+
+        if (aborted) {
+            ESP_LOGW(TAG, "FTP: Read aborted due to shutdown/unmount on '%s'", local_path);
+            send_ok = false;
+            break;
+        }
 
         if (r == 0) {
             if (read_err) {
@@ -403,17 +424,22 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
             send_ok = false;
             break;
         }
+        total_bytes_sent += r;
     }
 
     xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
-    if (ferror(f) != 0) {
+    if (app_sdcard_is_mounted()) {
+        if (ferror(f) != 0) {
+            send_ok = false;
+        }
+        fclose(f);
+    } else {
         send_ok = false;
     }
-    fclose(f);
     f = NULL;
     xSemaphoreGive(g_sd_mutex);
 
-    ESP_LOGI(TAG, "FTP: Finished sending data for '%s', closed file", local_path);
+    ESP_LOGI(TAG, "FTP: Sent %zu bytes for '%s', awaiting 226/250", total_bytes_sent, local_path);
 
     close(data_sock);
     data_sock = -1;
@@ -422,6 +448,7 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
      * Шаг 8: Ожидаем ответ 226 (или 250) Transfer complete
      * ---------------------------------------------------------------- */
     code = ftp_read_response(ctrl_sock, ctx->buf, sizeof(ctx->buf));
+    ESP_LOGI(TAG, "FTP: Transfer response code=%d", code);
     if (code != 226 && code != 250) {
         ESP_LOGE(TAG, "After data transfer: expected 226/250, got code=%d, resp='%.80s'",
                  code, ctx->buf);
@@ -460,7 +487,10 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
 cleanup:
     if (f != NULL) {
         xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
-        fclose(f);
+        if (app_sdcard_is_mounted()) {
+            fclose(f);
+        }
+        f = NULL;
         xSemaphoreGive(g_sd_mutex);
     }
     if (data_sock >= 0) {
@@ -470,6 +500,7 @@ cleanup:
         close(ctrl_sock);
     }
     free(ctx);
+    s_ftp_busy = false;
     return send_ok;
 }
 
@@ -551,6 +582,10 @@ static bool app_ftp_upload_dir(const char *src_dir, const char *dst_dir)
     char dst_path[512];
 
     while (true) {
+        if (s_ftp_shutdown) {
+            break;
+        }
+
         /* Шаг 1: под мьютексом находим имя следующего файла для отправки */
         bool found = false;
         xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
@@ -593,7 +628,7 @@ static bool app_ftp_upload_dir(const char *src_dir, const char *dst_dir)
             /* Шаг 3: под мьютексом безопасно перемещаем файл в папку .sd (с unlink в FatFs) */
             esp_err_t ren_err = ESP_FAIL;
             xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
-            if (app_sdcard_is_mounted()) {
+            if (!s_ftp_shutdown && app_sdcard_is_mounted()) {
                 ren_err = app_sdcard_safe_rename(src_path, dst_path);
             }
             xSemaphoreGive(g_sd_mutex);
@@ -620,35 +655,62 @@ static bool app_ftp_upload_dir(const char *src_dir, const char *dst_dir)
 static void app_ftp_task(void *pvParameters)
 {
     TickType_t last_ftp_check = xTaskGetTickCount() - pdMS_TO_TICKS(30000);
+    TickType_t last_wait_log = 0;
+    TickType_t last_idle_log = 0;
+    bool disabled_logged = false;
+    bool prev_connected = false;
+
+    ESP_LOGI(TAG, "FTP task started (server=%s:%u, gps_send=%d, wifi_send=%d)",
+             g_app_config.ftp_address, (unsigned)g_app_config.ftp_port,
+             g_app_config.gps_send, g_app_config.wifi_send);
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
 
+        if (s_ftp_shutdown) {
+            continue;
+        }
+
         EventBits_t bits = xEventGroupGetBits(g_network_event_group);
         bool is_connected = (bits & BIT_WIFI_CONNECTED) != 0;
+        bool just_connected = (is_connected && !prev_connected);
+        prev_connected = is_connected;
 
         TickType_t now = xTaskGetTickCount();
 
-        if (now - last_ftp_check < pdMS_TO_TICKS(30000)) {
+        if (!just_connected && (now - last_ftp_check < pdMS_TO_TICKS(30000))) {
             continue;
         }
 
         if (!g_app_config.gps_send && !g_app_config.wifi_send) {
+            if (!disabled_logged) {
+                disabled_logged = true;
+                ESP_LOGI(TAG, "FTP disabled: gps_send=0 and wifi_send=0");
+            }
             last_ftp_check = now;
             continue;
         }
 
         if (!has_files_for_upload()) {
+            if (is_connected && (just_connected || last_idle_log == 0 || (now - last_idle_log) >= pdMS_TO_TICKS(300000))) {
+                last_idle_log = now;
+                ESP_LOGI(TAG, "FTP idle: WiFi connected, no files in .rd");
+            }
             last_ftp_check = now;
             continue;
         }
 
         if (!is_connected) {
+            if (last_wait_log == 0 || (now - last_wait_log) >= pdMS_TO_TICKS(60000)) {
+                last_wait_log = now;
+                ESP_LOGI(TAG, "FTP waiting: ready files in .rd, WiFi not connected");
+            }
             continue; /* Ожидаем подключения от модуля WiFi */
         }
 
         last_ftp_check = now;
 
+        app_sdcard_log_dir_summary();
         ESP_LOGI(TAG, "Starting FTP upload session to %s:%d",
                  g_app_config.ftp_address, g_app_config.ftp_port);
 
@@ -671,8 +733,24 @@ static void app_ftp_task(void *pvParameters)
     }
 }
 
+void app_ftp_shutdown(void)
+{
+    s_ftp_shutdown = true;
+
+    int waited = 0;
+    while (s_ftp_busy && waited < 2000) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        waited += 20;
+    }
+    if (s_ftp_busy) {
+        ESP_LOGW(TAG, "FTP shutdown wait timed out after %d ms", waited);
+    }
+}
+
 esp_err_t app_ftp_init(void)
 {
+    s_ftp_shutdown = false;
+    s_ftp_busy = false;
     xTaskCreatePinnedToCore(app_ftp_task, "ftp_task", 8192, NULL, 2, NULL, 0);
     return ESP_OK;
 }

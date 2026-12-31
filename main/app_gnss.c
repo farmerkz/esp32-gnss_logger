@@ -76,6 +76,8 @@ static bool app_gnss_probe_baud(uint32_t baud, bool *out_ubx_detected)
     char nmea_prefix[8] = {0};
     size_t nmea_pos = 0;
     bool in_nmea = false;
+    uint32_t total_rx_bytes = 0;
+    uint32_t parse_errors = 0;
     TickType_t start_tick = xTaskGetTickCount();
 
     // Ожидаем ответа до 700 мс:
@@ -84,6 +86,7 @@ static bool app_gnss_probe_baud(uint32_t baud, bool *out_ubx_detected)
     while ((xTaskGetTickCount() - start_tick) < pdMS_TO_TICKS(700)) {
         rx_len = uart_read_bytes(GNSS_UART_NUM, rx_buf, sizeof(rx_buf), pdMS_TO_TICKS(20));
         if (rx_len > 0) {
+            total_rx_bytes += (uint32_t)rx_len;
             for (int i = 0; i < rx_len; i++) {
                 uint8_t b = rx_buf[i];
 
@@ -109,7 +112,9 @@ static bool app_gnss_probe_baud(uint32_t baud, bool *out_ubx_detected)
                 }
 
                 ubx_parse_result_t res = ubx_parser_process_byte(&s_ubx_parser, b);
-                if (res == UBX_PARSE_GOT_MON_VER || res == UBX_PARSE_GOT_PVT ||
+                if (res == UBX_PARSE_ERROR) {
+                    parse_errors++;
+                } else if (res == UBX_PARSE_GOT_MON_VER || res == UBX_PARSE_GOT_PVT ||
                     res == UBX_PARSE_GOT_ACK    || res == UBX_PARSE_GOT_OTHER) {
                     ESP_LOGI(TAG, "UBX response detected at %lu baud!", baud);
                     if (out_ubx_detected != NULL) {
@@ -127,6 +132,8 @@ static bool app_gnss_probe_baud(uint32_t baud, bool *out_ubx_detected)
         return true;
     }
 
+    ESP_LOGI(TAG, "Probe %lu baud: no valid UBX/NMEA (rx_bytes=%lu, ubx_err=%lu)",
+             baud, (unsigned long)total_rx_bytes, (unsigned long)parse_errors);
     return false;
 }
 
@@ -182,13 +189,26 @@ static void app_gnss_sync_system_time(const ubx_nav_pvt_t *pvt)
 static void app_gnss_rx_task(void *pvParameters)
 {
     uint8_t rx_buf[256];
+    uint32_t rx_bytes_win = 0;
+    uint32_t pvt_cnt = 0;
+    uint32_t dop_cnt = 0;
+    uint32_t ack_cnt = 0;
+    uint32_t nak_cnt = 0;
+    uint32_t err_cnt = 0;
+    uint32_t other_cnt = 0;
+    TickType_t last_stat_tick = xTaskGetTickCount();
+
+    ESP_LOGI(TAG, "GNSS RX task started");
+
     for (;;) {
         int rx_len = uart_read_bytes(GNSS_UART_NUM, rx_buf, sizeof(rx_buf), pdMS_TO_TICKS(50));
         if (rx_len > 0) {
+            rx_bytes_win += (uint32_t)rx_len;
             for (int i = 0; i < rx_len; i++) {
                 ubx_parse_result_t res = ubx_parser_process_byte(&s_ubx_parser, rx_buf[i]);
 
                 if (res == UBX_PARSE_GOT_PVT) {
+                    pvt_cnt++;
                     xSemaphoreTake(s_pvt_mutex, portMAX_DELAY);
 
                     memcpy(&s_latest_pvt, &s_ubx_parser.last_pvt, sizeof(ubx_nav_pvt_t));
@@ -196,8 +216,15 @@ static void app_gnss_rx_task(void *pvParameters)
                     s_last_pvt_tick = xTaskGetTickCount();
 
                     bool current_fix = (s_latest_pvt.fixType == 3 && (s_latest_pvt.flags & 0x01));
-                    if (current_fix != s_prev_fix_state) {
+                    bool fix_changed = (current_fix != s_prev_fix_state);
+                    if (fix_changed) {
                         s_prev_fix_state = current_fix;
+                    }
+
+                    app_gnss_sync_system_time(&s_latest_pvt);
+                    xSemaphoreGive(s_pvt_mutex);
+
+                    if (fix_changed) {
                         if (current_fix) {
                             ESP_LOGI(TAG, "GNSS 3D Fix ACQUIRED!");
                         } else {
@@ -205,17 +232,62 @@ static void app_gnss_rx_task(void *pvParameters)
                         }
                     }
 
-                    app_gnss_sync_system_time(&s_latest_pvt);
-                    xSemaphoreGive(s_pvt_mutex);
-
                 } else if (res == UBX_PARSE_GOT_DOP) {
+                    dop_cnt++;
                     // Сохраняем DOP данные под тем же мьютексом (iTOW связывает их с PVT)
                     xSemaphoreTake(s_pvt_mutex, portMAX_DELAY);
                     memcpy(&s_latest_dop, &s_ubx_parser.last_dop, sizeof(ubx_nav_dop_t));
                     s_has_dop = true;
                     xSemaphoreGive(s_pvt_mutex);
+                } else if (res == UBX_PARSE_GOT_ACK) {
+                    ack_cnt++;
+                    ESP_LOGI(TAG, "UBX ACK: cls=0x%02X id=0x%02X",
+                             s_ubx_parser.last_ack.clsID, s_ubx_parser.last_ack.msgID);
+                } else if (res == UBX_PARSE_GOT_NAK) {
+                    nak_cnt++;
+                    ESP_LOGW(TAG, "UBX NAK: cls=0x%02X id=0x%02X",
+                             s_ubx_parser.last_ack.clsID, s_ubx_parser.last_ack.msgID);
+                } else if (res == UBX_PARSE_ERROR) {
+                    err_cnt++;
+                } else if (res == UBX_PARSE_GOT_OTHER || res == UBX_PARSE_GOT_MON_VER) {
+                    other_cnt++;
                 }
             }
+        }
+
+        TickType_t now_tick = xTaskGetTickCount();
+        if ((now_tick - last_stat_tick) >= pdMS_TO_TICKS(30000)) {
+            last_stat_tick = now_tick;
+            if (pvt_cnt > 0) {
+                ubx_nav_pvt_t snap;
+                bool has_snap = false;
+                xSemaphoreTake(s_pvt_mutex, portMAX_DELAY);
+                if (s_has_pvt) {
+                    memcpy(&snap, &s_latest_pvt, sizeof(ubx_nav_pvt_t));
+                    has_snap = true;
+                }
+                xSemaphoreGive(s_pvt_mutex);
+
+                if (has_snap) {
+                    ESP_LOGI(TAG, "GNSS 30s: pvt=%lu dop=%lu ack=%lu nak=%lu err=%lu | fixType=%u flags=0x%02X(fixOK=%u) valid=0x%02X numSV=%u pDOP=%.2f hAcc=%.2fm utc=%04u-%02u-%02u %02u:%02u:%02u",
+                             (unsigned long)pvt_cnt, (unsigned long)dop_cnt,
+                             (unsigned long)ack_cnt, (unsigned long)nak_cnt, (unsigned long)err_cnt,
+                             snap.fixType, snap.flags, (snap.flags & 0x01), snap.valid,
+                             snap.numSV, snap.pDOP * 0.01, snap.hAcc * 1e-3,
+                             snap.year, snap.month, snap.day, snap.hour, snap.min, snap.sec);
+                }
+            } else {
+                ESP_LOGW(TAG, "GNSS 30s: NO NAV-PVT (rx_bytes=%lu, err=%lu, other=%lu, ack=%lu, nak=%lu)",
+                         (unsigned long)rx_bytes_win, (unsigned long)err_cnt,
+                         (unsigned long)other_cnt, (unsigned long)ack_cnt, (unsigned long)nak_cnt);
+            }
+            rx_bytes_win = 0;
+            pvt_cnt = 0;
+            dop_cnt = 0;
+            ack_cnt = 0;
+            nak_cnt = 0;
+            err_cnt = 0;
+            other_cnt = 0;
         }
     }
 }
@@ -321,11 +393,13 @@ esp_err_t app_gnss_init(void)
     // Включаем NAV-PVT (0x01/0x07) — основной источник координат, времени и скорости
     msg_len = ubx_build_cfg_msg(cfg_msg_cmd, UBX_CLASS_NAV, UBX_NAV_PVT, 1);
     uart_write_bytes(GNSS_UART_NUM, (const char *)cfg_msg_cmd, msg_len);
+    ESP_LOGI(TAG, "Sent UBX-CFG-MSG: enable NAV-PVT (rate=1)");
     vTaskDelay(pdMS_TO_TICKS(50));
 
     // Включаем NAV-DOP (0x01/0x04) — коэффициенты точности (hDOP, vDOP, pDOP и др.)
     msg_len = ubx_build_cfg_msg(cfg_msg_cmd, UBX_CLASS_NAV, UBX_NAV_DOP, 1);
     uart_write_bytes(GNSS_UART_NUM, (const char *)cfg_msg_cmd, msg_len);
+    ESP_LOGI(TAG, "Sent UBX-CFG-MSG: enable NAV-DOP (rate=1)");
     vTaskDelay(pdMS_TO_TICKS(50));
 
     // 4. Конфигурация параметров навигации (маски PDOP/PACC, если заданы в конфиге)
@@ -333,13 +407,22 @@ esp_err_t app_gnss_init(void)
         uint8_t cfg_nav5_cmd[48];
         size_t  nav5_len = ubx_build_cfg_nav5(cfg_nav5_cmd, g_app_config.pdop_mask, g_app_config.pacc_mask);
         uart_write_bytes(GNSS_UART_NUM, (const char *)cfg_nav5_cmd, nav5_len);
+        uint16_t pdop_pkt = (uint16_t)cfg_nav5_cmd[6 + 14] | ((uint16_t)cfg_nav5_cmd[6 + 15] << 8);
+        uint16_t pacc_pkt = (uint16_t)cfg_nav5_cmd[6 + 18] | ((uint16_t)cfg_nav5_cmd[6 + 19] << 8);
+        ESP_LOGI(TAG, "Sent UBX-CFG-NAV5: cfg(pdop=%u, pacc=%u) -> applyMask=0x%02X%02X, pDop=%u, pAcc=%u",
+                 (unsigned)g_app_config.pdop_mask, (unsigned)g_app_config.pacc_mask,
+                 cfg_nav5_cmd[6 + 1], cfg_nav5_cmd[6 + 0],
+                 (unsigned)pdop_pkt, (unsigned)pacc_pkt);
         vTaskDelay(pdMS_TO_TICKS(50));
+    } else {
+        ESP_LOGI(TAG, "UBX-CFG-NAV5 skipped (pdop_mask=0, pacc_mask=0)");
     }
 
     // 5. Установка частоты навигационных решений: 1 Гц (1000 мс)
     uint8_t cfg_rate_cmd[16];
     size_t  rate_len = ubx_build_cfg_rate(cfg_rate_cmd, 1000);
     uart_write_bytes(GNSS_UART_NUM, (const char *)cfg_rate_cmd, rate_len);
+    ESP_LOGI(TAG, "Sent UBX-CFG-RATE: 1000 ms (1 Hz)");
     vTaskDelay(pdMS_TO_TICKS(50));
 
     // 6. Сброс парсера перед запуском задачи приёма — исключаем «грязное» состояние FSM

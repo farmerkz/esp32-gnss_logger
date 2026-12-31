@@ -199,14 +199,66 @@ esp_err_t app_sdcard_init(void)
     return ESP_OK;
 }
 
+static int count_reg_files_locked(const char *path)
+{
+    int count = 0;
+    DIR *dir = opendir(path);
+    if (dir == NULL) {
+        return -1;
+    }
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (entry->d_type == DT_REG) {
+            count++;
+        }
+    }
+    closedir(dir);
+    return count;
+}
+
+void app_sdcard_log_dir_summary(void)
+{
+    if (g_sd_mutex == NULL || !s_sd_mounted) {
+        ESP_LOGW(TAG, "SD dirs summary skipped: SD not mounted");
+        return;
+    }
+
+    int g_wk = -1, g_rd = -1, g_sd = -1;
+    int w_wk = -1, w_rd = -1, w_sd = -1;
+
+    xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+    if (s_sd_mounted) {
+        g_wk = count_reg_files_locked(DIR_GPS_WK);
+        g_rd = count_reg_files_locked(DIR_GPS_RD);
+        g_sd = count_reg_files_locked(DIR_GPS_SD);
+        w_wk = count_reg_files_locked(DIR_WIFI_WK);
+        w_rd = count_reg_files_locked(DIR_WIFI_RD);
+        w_sd = count_reg_files_locked(DIR_WIFI_SD);
+    }
+    xSemaphoreGive(g_sd_mutex);
+
+    ESP_LOGI(TAG, "SD dirs: gps[wk=%d rd=%d sd=%d] wifi[wk=%d rd=%d sd=%d]",
+             g_wk, g_rd, g_sd, w_wk, w_rd, w_sd);
+}
+
 static void cleanup_work_dir(const char *wk_dir, const char *rd_dir, bool is_gpx)
 {
     char filename[256];
     char src_path[512];
     char dst_path[512];
     int processed = 0;
+    int moved = 0;
+    int deleted_small = 0;
+    int errors = 0;
     const int max_files_per_boot = 512;
     const char *kind = is_gpx ? "GPS" : "WiFi";
+    uint32_t cfg_min_size = g_app_config.min_track_size;
+    if (cfg_min_size == 0) {
+        cfg_min_size = 1000;
+    }
+
+    ESP_LOGI(TAG, "Cleanup %s work dir '%s' (min_size=%lu B)",
+             kind, wk_dir, (unsigned long)cfg_min_size);
 
     /* Паттерн "найти 1 файл -> closedir -> обработать -> повторить":
      * исключает сбой итератора readdir() в FatFs LFN при unlink/rename. */
@@ -237,18 +289,22 @@ static void cleanup_work_dir(const char *wk_dir, const char *rd_dir, bool is_gpx
         snprintf(dst_path, sizeof(dst_path), "%s/%s", rd_dir, filename);
 
         struct stat st;
-        uint32_t min_size = g_app_config.min_track_size;
-        if (min_size == 0) {
-            min_size = 1000;
+        uint32_t min_size = cfg_min_size;
+        int stat_rc = stat(src_path, &st);
+        if (stat_rc != 0) {
+            errors++;
+            ESP_LOGW(TAG, "stat() failed for '%s': errno=%d", src_path, errno);
         }
 
-        if (stat(src_path, &st) == 0 && (uint32_t)st.st_size < min_size) {
+        if (stat_rc == 0 && (uint32_t)st.st_size < min_size) {
             if (unlink(src_path) != 0) {
+                errors++;
                 ESP_LOGE(TAG, "Failed to delete small %s file '%s': errno=%d",
                          kind, filename, errno);
                 xSemaphoreGive(g_sd_mutex);
                 break;
             }
+            deleted_small++;
             ESP_LOGI(TAG, "Deleted small %s file (%ld bytes < %lu): %s",
                      kind, (long)st.st_size, (unsigned long)min_size, filename);
         } else {
@@ -257,6 +313,7 @@ static void cleanup_work_dir(const char *wk_dir, const char *rd_dir, bool is_gpx
             } else {
                 esp_err_t repair_ret = app_wigle_repair_csv(src_path);
                 if (repair_ret != ESP_OK) {
+                    errors++;
                     ESP_LOGW(TAG, "CSV repair failed for '%s', moving anyway", filename);
                 }
             }
@@ -264,11 +321,13 @@ static void cleanup_work_dir(const char *wk_dir, const char *rd_dir, bool is_gpx
             /* Проверяем, существует ли файл после ремонта (пустой/битый мог быть удалён) */
             if (stat(src_path, &st) == 0) {
                 if (app_sdcard_safe_rename(src_path, dst_path) != ESP_OK) {
+                    errors++;
                     ESP_LOGE(TAG, "Failed to move leftover %s file '%s' to ready dir",
                              kind, filename);
                     xSemaphoreGive(g_sd_mutex);
                     break;
                 }
+                moved++;
                 ESP_LOGI(TAG, "Moved leftover %s file to ready: %s", kind, filename);
             }
         }
@@ -280,6 +339,9 @@ static void cleanup_work_dir(const char *wk_dir, const char *rd_dir, bool is_gpx
     if (processed >= max_files_per_boot) {
         ESP_LOGW(TAG, "Reached cleanup limit (%d files) in %s", max_files_per_boot, wk_dir);
     }
+
+    ESP_LOGI(TAG, "Cleanup %s done: processed=%d, moved=%d, deleted_small=%d, errors=%d",
+             kind, processed, moved, deleted_small, errors);
 }
 
 void app_sdcard_cleanup_work_dirs(void)

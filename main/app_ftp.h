@@ -18,6 +18,11 @@ extern "C" {
  */
 esp_err_t app_ftp_init(void);
 
+/**
+ * @brief Безопасная остановка FTP-задачи и ожидание завершения активной операции с SD.
+ */
+void app_ftp_shutdown(void);
+
 #ifdef __cplusplus
 }
 #endif

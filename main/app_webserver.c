@@ -6,6 +6,7 @@
 #include "app_webserver.h"
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <sys/param.h>
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -132,7 +133,7 @@ static const char INDEX_HTML[] =
 "<div class=\"cfg-grid\">"
 "<div class=\"cfg-field\"><label>ID Модуля (max 7) <span id=\"def_moduleid\" class=\"badge-default\"></span></label><input type=\"text\" id=\"c_moduleid\" maxlength=\"7\"></div>"
 "<div class=\"cfg-field\"><label>PACC Mask (в метрах) <span id=\"def_paccmask\" class=\"badge-default\"></span></label><input type=\"number\" id=\"c_paccmask\" min=\"0\" max=\"65535\"></div>"
-"<div class=\"cfg-field\"><label>PDOP Mask (*10) <span id=\"def_pdopmask\" class=\"badge-default\"></span></label><input type=\"number\" id=\"c_pdopmask\" min=\"0\" max=\"65535\"></div>"
+"<div class=\"cfg-field\"><label>PDOP Mask (целое, напр. 8 = 8.0) <span id=\"def_pdopmask\" class=\"badge-default\"></span></label><input type=\"number\" id=\"c_pdopmask\" min=\"0\" max=\"65535\"></div>"
 "<div class=\"cfg-field\"><label>Часовой пояс (UTC offset, ч) <span id=\"def_timezone\" class=\"badge-default\"></span></label><input type=\"number\" id=\"c_timezone\" min=\"-12\" max=\"14\"></div>"
 "<div class=\"cfg-field\"><label>Мин. размер файла .wk (байты) <span id=\"def_mintracksize\" class=\"badge-default\"></span></label><input type=\"number\" id=\"c_mintracksize\" min=\"100\" max=\"10485760\"></div>"
 "</div>"
@@ -174,7 +175,9 @@ static const char INDEX_HTML[] =
 "<label><input type=\"checkbox\" id=\"sc\" checked> Автопрокрутка</label>"
 "<button class=\"btn\" style=\"padding:4px 8px;font-size:0.75rem;margin-left:8px;\" onclick=\"ll()\">Обновить</button>"
 "<button class=\"btn\" style=\"padding:4px 8px;font-size:0.75rem;margin-left:4px;background:var(--border);color:#fff;\" onclick=\"cl()\">Очистить</button>"
+"<button class=\"btn\" style=\"padding:4px 8px;font-size:0.75rem;margin-left:4px;background:var(--ok);color:#000;\" onclick=\"dl()\">📥 Скачать syslog</button>"
 "</div></div>"
+"<div id=\"log_sd_warn\" style=\"display:none;color:var(--warn);font-size:0.8rem;margin-bottom:8px;\">⚠️ SD-карта недоступна: журнал работает из кольцевого DRAM-буфера.</div>"
 "<div class=\"logbox\" id=\"lb\">Загрузка...</div>"
 "</div></div>"
 "<script>"
@@ -186,6 +189,7 @@ static const char INDEX_HTML[] =
 "document.getElementById('chk_sd').innerHTML=d.sd_ok?'<span class=\"badge-ok\">🟢 ОК</span>':'<span class=\"badge-err\">🔴 Ошибка</span>';"
 "document.getElementById('chk_gnss').innerHTML=d.gnss_ok?'<span class=\"badge-ok\">🟢 ОК</span>':'<span class=\"badge-err\">🔴 Ошибка</span>';"
 "document.getElementById('warn_banner').style.display=(!d.sd_ok||!d.gnss_ok)?'block':'none';"
+"document.getElementById('log_sd_warn').style.display=(!d.sd_ok)?'block':'none';"
 "document.getElementById('wardriving_banner').style.display='block';"
 "document.getElementById('bld').innerText=d.build_date||'-';"
 "document.getElementById('fwv').innerText=d.fw_version||'-';"
@@ -219,6 +223,7 @@ static const char INDEX_HTML[] =
 "x.onerror=()=>{st.style.color='var(--err)';st.innerText='❌ Ошибка сети!';btn.disabled=false;};x.send(file);}"
 "function ll(){fetch('/api/log').then(r=>r.text()).then(t=>{const box=document.getElementById('lb');box.innerText=t||'Лог пуст';if(document.getElementById('sc').checked)box.scrollTop=box.scrollHeight;});}"
 "function cl(){fetch('/api/log?clear=1').then(()=>ll());}"
+"function dl(){const a=document.createElement('a');a.href='/api/syslog/download';document.body.appendChild(a);a.click();document.body.removeChild(a);setTimeout(ll,2500);}"
 "function cp(id){const v=document.getElementById('c_'+id).value;document.getElementById('w_'+id+'_c').style.display=v.length>0?'flex':'none';}"
 "function bd(k,v,d){const el=document.getElementById('def_'+k);if(el){el.innerText=(v===d)?'[По умолчанию]':'';}}"
 "function lc(){fetch('/api/config').then(r=>r.json()).then(res=>{"
@@ -470,8 +475,8 @@ static esp_err_t reboot_post_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, "{\"status\":\"ok\",\"message\":\"Rebooting...\"}", HTTPD_RESP_USE_STRLEN);
 
-    /* O-3: используем единую задачу с задержкой 1 сек (передаётся параметром) */
-    xTaskCreate(reboot_task, "user_reboot", 2048, (void *)(uintptr_t)1000, 5, NULL);
+    /* Используем единую задачу со стеком 3072 байт для безопасного закрытия файлов и размонтирования SD */
+    xTaskCreate(reboot_task, "user_reboot", 3072, (void *)(uintptr_t)1000, 5, NULL);
     return ESP_OK;
 }
 
@@ -493,18 +498,187 @@ static esp_err_t log_get_handler(httpd_req_t *req)
         }
     }
 
-    char *buf = (char *)malloc(LOG_BUFFER_SIZE);
+    size_t alloc_size = LOG_BUFFER_SIZE;
+    char *buf = (char *)malloc(alloc_size);
+    if (buf == NULL) {
+        alloc_size = 4096;
+        buf = (char *)malloc(alloc_size);
+    }
     if (buf == NULL) {
         httpd_resp_send_500(req);
         return ESP_FAIL;
     }
 
-    size_t len = app_log_buffer_get(buf, LOG_BUFFER_SIZE);
+    size_t len = app_log_buffer_get(buf, alloc_size);
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_send(req, buf, len);
 
     free(buf);
     return ESP_OK;
+}
+
+// ====================================================================================
+// Handler GET /api/syslog/download (Выгрузка syslog.txt и ротация или fallback из DRAM)
+// ====================================================================================
+static volatile bool s_syslog_dl_in_progress = false;
+
+static void build_syslog_filename(bool from_ram, char *out_name, size_t out_size)
+{
+    char mod_id[16] = "00";
+    if (app_config_is_valid() && g_app_config.module_id[0] != '\0') {
+        size_t j = 0;
+        for (size_t i = 0; g_app_config.module_id[i] != '\0' && j + 1 < sizeof(mod_id); i++) {
+            unsigned char c = (unsigned char)g_app_config.module_id[i];
+            if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                (c >= 'a' && c <= 'z') || c == '-' || c == '_') {
+                mod_id[j++] = (char)c;
+            }
+        }
+        if (j > 0) {
+            mod_id[j] = '\0';
+        }
+    }
+
+    time_t now = 0;
+    struct tm utc_tm;
+    time(&now);
+    gmtime_r(&now, &utc_tm);
+
+    if (utc_tm.tm_year >= (2020 - 1900)) {
+        snprintf(out_name, out_size, "syslog%s-%s-%04d%02d%02d_%02d%02d%02d.log",
+                 from_ram ? "-ram" : "", mod_id,
+                 utc_tm.tm_year + 1900, utc_tm.tm_mon + 1, utc_tm.tm_mday,
+                 utc_tm.tm_hour, utc_tm.tm_min, utc_tm.tm_sec);
+    } else {
+        snprintf(out_name, out_size, "syslog%s-%s.log",
+                 from_ram ? "-ram" : "", mod_id);
+    }
+}
+
+static esp_err_t syslog_download_get_handler(httpd_req_t *req)
+{
+    if (!is_authenticated(req)) {
+        return send_401(req);
+    }
+
+    if (s_syslog_dl_in_progress) {
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_send(req, "Syslog download already in progress", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+
+    s_syslog_dl_in_progress = true;
+
+    char snapshot_path[64] = {0};
+    long file_size = 0;
+    esp_err_t prep_err = app_syslog_prepare_download(snapshot_path, sizeof(snapshot_path), &file_size);
+
+    char filename[64];
+    char disp_hdr[112];
+
+    if (prep_err == ESP_OK) {
+        build_syslog_filename(false, filename, sizeof(filename));
+        snprintf(disp_hdr, sizeof(disp_hdr), "attachment; filename=\"%s\"", filename);
+
+        httpd_resp_set_type(req, "text/plain; charset=utf-8");
+        httpd_resp_set_hdr(req, "Content-Disposition", disp_hdr);
+        httpd_resp_set_hdr(req, "X-Log-Source", "sdcard");
+
+        char *chunk = (char *)malloc(2048);
+        FILE *f = NULL;
+        bool transfer_ok = false;
+        size_t total_sent = 0;
+
+        if (chunk != NULL && g_sd_mutex != NULL && app_sdcard_is_mounted()) {
+            xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+            if (app_sdcard_is_mounted()) {
+                f = fopen(snapshot_path, "rb");
+            }
+            xSemaphoreGive(g_sd_mutex);
+
+            if (f != NULL) {
+                transfer_ok = true;
+                while (true) {
+                    size_t r = 0;
+                    bool sd_ok = false;
+
+                    xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+                    if (app_sdcard_is_mounted()) {
+                        sd_ok = true;
+                        r = fread(chunk, 1, 2048, f);
+                    }
+                    xSemaphoreGive(g_sd_mutex);
+
+                    if (!sd_ok) {
+                        transfer_ok = false;
+                        break;
+                    }
+                    if (r == 0) {
+                        break;
+                    }
+                    if (httpd_resp_send_chunk(req, chunk, (ssize_t)r) != ESP_OK) {
+                        transfer_ok = false;
+                        break;
+                    }
+                    total_sent += r;
+                }
+
+                xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+                if (app_sdcard_is_mounted()) {
+                    fclose(f);
+                }
+                xSemaphoreGive(g_sd_mutex);
+                f = NULL;
+
+                if (transfer_ok) {
+                    httpd_resp_send_chunk(req, NULL, 0);
+                }
+            } else {
+                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to open syslog snapshot");
+            }
+        } else {
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory or SD unavailable");
+        }
+
+        free(chunk);
+        app_syslog_finish_download(snapshot_path, transfer_ok, total_sent);
+        s_syslog_dl_in_progress = false;
+        return transfer_ok ? ESP_OK : ESP_FAIL;
+    }
+
+    if (prep_err == ESP_ERR_INVALID_STATE || prep_err == ESP_ERR_NOT_FOUND) {
+        size_t alloc_size = LOG_BUFFER_SIZE;
+        char *buf = (char *)malloc(alloc_size);
+        if (buf == NULL) {
+            alloc_size = 4096;
+            buf = (char *)malloc(alloc_size);
+        }
+        if (buf == NULL) {
+            s_syslog_dl_in_progress = false;
+            httpd_resp_send_500(req);
+            return ESP_FAIL;
+        }
+
+        size_t len = app_log_buffer_get(buf, alloc_size);
+        build_syslog_filename(true, filename, sizeof(filename));
+        snprintf(disp_hdr, sizeof(disp_hdr), "attachment; filename=\"%s\"", filename);
+
+        httpd_resp_set_type(req, "text/plain; charset=utf-8");
+        httpd_resp_set_hdr(req, "Content-Disposition", disp_hdr);
+        httpd_resp_set_hdr(req, "X-Log-Source", "dram");
+        httpd_resp_send(req, buf, len);
+        free(buf);
+
+        ESP_LOGI(TAG, "Syslog downloaded from DRAM buffer via Web UI (%zu bytes, sd_mounted=%d)",
+                 len, app_sdcard_is_mounted());
+        s_syslog_dl_in_progress = false;
+        return ESP_OK;
+    }
+
+    ESP_LOGE(TAG, "app_syslog_prepare_download failed: %s", esp_err_to_name(prep_err));
+    s_syslog_dl_in_progress = false;
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to prepare syslog download");
+    return ESP_FAIL;
 }
 
 
@@ -884,6 +1058,14 @@ esp_err_t app_webserver_start(void)
         .user_ctx = NULL
     };
     httpd_register_uri_handler(s_server, &log_uri);
+
+    httpd_uri_t syslog_dl_uri = {
+        .uri      = "/api/syslog/download",
+        .method   = HTTP_GET,
+        .handler  = syslog_download_get_handler,
+        .user_ctx = NULL
+    };
+    httpd_register_uri_handler(s_server, &syslog_dl_uri);
 
     httpd_uri_t update_uri = {
         .uri      = "/api/update",

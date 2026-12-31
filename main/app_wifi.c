@@ -27,6 +27,9 @@ static void event_handler(void *arg, esp_event_base_t event_base,
 {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         ESP_LOGI(TAG, "WiFi STA started.");
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_CONNECTED) {
+        wifi_event_sta_connected_t *conn = (wifi_event_sta_connected_t *)event_data;
+        ESP_LOGI(TAG, "WiFi STA connected: channel=%u, authmode=%d", conn->channel, (int)conn->authmode);
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *disc = (wifi_event_sta_disconnected_t *)event_data;
         s_is_connected = false;
@@ -87,6 +90,8 @@ static void app_wifi_task(void *pvParameters)
                     esp_wifi_disconnect();
                     vTaskDelay(pdMS_TO_TICKS(100));
                 }
+                ESP_LOGI(TAG, "Connecting to SSID '%s' (attempt %d/%d)...",
+                         g_app_config.wifi_ssid, retry_count + 1, MAX_RETRIES);
                 esp_wifi_connect();
                 // Ждем либо получения IP (BIT_WIFI_CONNECTED), либо мы сами отвалимся и retry++
                 // Для этого ждем 15 секунд на попытку
@@ -101,6 +106,10 @@ static void app_wifi_task(void *pvParameters)
                            (xEventGroupGetBits(g_network_event_group) & BIT_AP_AVAILABLE)) {
                         vTaskDelay(pdMS_TO_TICKS(1000));
                     }
+                    EventBits_t exit_bits = xEventGroupGetBits(g_network_event_group);
+                    ESP_LOGI(TAG, "Leaving WiFi connected loop (connected=%d, ap_avail=%d)",
+                             (exit_bits & BIT_WIFI_CONNECTED) != 0,
+                             (exit_bits & BIT_AP_AVAILABLE) != 0);
                 } else {
                     retry_count++;
                     ESP_LOGW(TAG, "Connection attempt %d/%d failed.", retry_count, MAX_RETRIES);
@@ -128,8 +137,10 @@ static void app_wifi_task(void *pvParameters)
         s_disconnect_expected = true;
         xEventGroupClearBits(g_network_event_group, BIT_WIFI_DISCONNECTED);
         esp_wifi_disconnect();
-        xEventGroupWaitBits(g_network_event_group, BIT_WIFI_DISCONNECTED,
-                            pdFALSE, pdFALSE, pdMS_TO_TICKS(2000));
+        EventBits_t disc_bits = xEventGroupWaitBits(g_network_event_group, BIT_WIFI_DISCONNECTED,
+                                                    pdFALSE, pdFALSE, pdMS_TO_TICKS(2000));
+        ESP_LOGI(TAG, "Disconnect wait result: %s",
+                 (disc_bits & BIT_WIFI_DISCONNECTED) ? "confirmed" : "timeout (2000 ms)");
         xEventGroupClearBits(g_network_event_group, BIT_WIFI_CONNECTED);
         s_is_connected = false;
 

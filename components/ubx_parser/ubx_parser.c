@@ -237,8 +237,12 @@ size_t ubx_build_cfg_nav5(uint8_t *buffer, uint16_t pdop_mask, uint16_t pacc_mas
     payload[2] = 3;                  // dynModel = Pedestrian (3)
     payload[3] = 3;                  // fixMode = Auto 2D/3D
 
-    // pDop mask уже задаётся в масштабе *10 (дефолт u-blox 25.0 -> 250)
-    uint16_t pdop_val = (pdop_mask > 0) ? pdop_mask : 250;
+    // pDop в UBX-CFG-NAV5 задаётся в масштабе 0.1; pdop_mask в конфиге — целое значение PDOP (напр. 8 -> 80 = 8.0)
+    uint16_t pdop_val = 250; // дефолт u-blox 25.0
+    if (pdop_mask > 0) {
+        uint32_t scaled = (uint32_t)pdop_mask * 10U;
+        pdop_val = (scaled > 65535U) ? 65535U : (uint16_t)scaled;
+    }
     payload[14] = pdop_val & 0xFF;
     payload[15] = (pdop_val >> 8) & 0xFF;
 

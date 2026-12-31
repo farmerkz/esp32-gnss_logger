@@ -255,20 +255,43 @@ static void app_gpx_task(void *pvParameters)
     ubx_nav_pvt_t pvt;
     char date_str[32];
     char time_str[32];
+    uint32_t total_points_in_file = 0;
+    uint32_t skipped_no_fix = 0;
+    uint32_t skipped_dup_itow = 0;
+    uint32_t io_errors = 0;
+    long last_file_size = -1;
+    TickType_t last_stat_tick = xTaskGetTickCount();
+
+    ESP_LOGI(TAG, "GPX task started");
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(500));
+
+        TickType_t now_tick = xTaskGetTickCount();
+        if ((now_tick - last_stat_tick) >= pdMS_TO_TICKS(60000)) {
+            last_stat_tick = now_tick;
+            const char *active_name = (s_current_gpx_file != NULL) ? s_current_gpx_path : "none";
+            ESP_LOGI(TAG, "GPX 60s: file='%s', pts=%lu, size=%ld B, no_fix=%lu, dup_itow=%lu, io_err=%lu",
+                     active_name, (unsigned long)total_points_in_file, last_file_size,
+                     (unsigned long)skipped_no_fix, (unsigned long)skipped_dup_itow,
+                     (unsigned long)io_errors);
+            skipped_no_fix = 0;
+            skipped_dup_itow = 0;
+            io_errors = 0;
+        }
 
         if (s_gpx_shutdown) {
             continue;
         }
 
         if (!app_gnss_get_valid_pvt(&pvt, 5000)) {
+            skipped_no_fix++;
             continue;
         }
 
         /* Дедупликация по iTOW: не пишем одну и ту же эпоху дважды */
         if (s_has_logged_itow && pvt.iTOW == s_last_logged_itow) {
+            skipped_dup_itow++;
             continue;
         }
 
@@ -288,10 +311,20 @@ static void app_gpx_task(void *pvParameters)
             continue;
         }
 
-        /* Если файл не открыт — создаём новый трек в папке gps.wk */
+        /* Если файл не открыт — создаём новый трек в папке gps.wk (без перезаписи существующего) */
         if (s_current_gpx_file == NULL) {
             snprintf(s_current_gpx_path, sizeof(s_current_gpx_path),
                      "%s/gps-%s_%s.gpx", DIR_GPS_WK, date_str, time_str);
+            struct stat st;
+            if (stat(s_current_gpx_path, &st) == 0) {
+                for (unsigned suffix = 1; suffix <= 99; suffix++) {
+                    snprintf(s_current_gpx_path, sizeof(s_current_gpx_path),
+                             "%s/gps-%s_%s_%u.gpx", DIR_GPS_WK, date_str, time_str, suffix);
+                    if (stat(s_current_gpx_path, &st) != 0) {
+                        break;
+                    }
+                }
+            }
 
             s_current_gpx_file = fopen(s_current_gpx_path, "w");
             if (s_current_gpx_file != NULL) {
@@ -302,18 +335,25 @@ static void app_gpx_task(void *pvParameters)
                         "<trk><name>TRK-%sT%02d:%02d:%02d-%s</name>\n<trkseg>\n",
                         date_str, date_str, pvt.hour, pvt.min, pvt.sec, g_app_config.module_id);
                 int fd = fileno(s_current_gpx_file);
-                if (hdr_ret <= 0 || fflush(s_current_gpx_file) != 0 || (fd >= 0 && fsync(fd) != 0)) {
-                    ESP_LOGE(TAG, "Failed to write GPX header to '%s': errno=%d",
-                             s_current_gpx_path, errno);
+                int flush_rc = fflush(s_current_gpx_file);
+                int fsync_rc = (fd >= 0) ? fsync(fd) : -1;
+                if (hdr_ret <= 0 || flush_rc != 0 || (fd >= 0 && fsync_rc != 0)) {
+                    io_errors++;
+                    ESP_LOGE(TAG, "Failed to write GPX header to '%s': hdr_ret=%d, flush=%d, fsync=%d, errno=%d",
+                             s_current_gpx_path, hdr_ret, flush_rc, fsync_rc, errno);
                     fclose(s_current_gpx_file);
                     unlink(s_current_gpx_path);
                     s_current_gpx_file = NULL;
+                    last_file_size = -1;
                 } else {
                     s_gpx_points_since_sync = 0;
+                    total_points_in_file = 0;
+                    last_file_size = ftell(s_current_gpx_file);
                     ESP_LOGI(TAG, "Created new GPX file: %s", s_current_gpx_path);
                     play_rotate = true;
                 }
             } else {
+                io_errors++;
                 ESP_LOGE(TAG, "Failed to open new GPX file '%s': errno=%d",
                          s_current_gpx_path, errno);
             }
@@ -364,20 +404,27 @@ static void app_gpx_task(void *pvParameters)
             }
 
             if (!io_ok) {
+                io_errors++;
                 ESP_LOGE(TAG, "GPX write/sync error on '%s': errno=%d. Closing file for recovery.",
                          s_current_gpx_path, errno);
                 fclose(s_current_gpx_file);
                 s_current_gpx_file = NULL;
                 s_gpx_points_since_sync = 0;
+                total_points_in_file = 0;
+                last_file_size = -1;
             } else {
                 s_has_logged_itow = true;
                 s_last_logged_itow = pvt.iTOW;
+                total_points_in_file++;
                 ESP_LOGD(TAG, "Written GPX point at lat=%.7f, lon=%.7f", lat, lon);
 
                 /* Ротация при превышении 50 МБ без повторного открытия файла */
                 long current_size = ftell(s_current_gpx_file);
+                last_file_size = current_size;
                 if (current_size >= GPX_MAX_FILE_SIZE) {
                     close_active_gpx_locked(true);
+                    total_points_in_file = 0;
+                    last_file_size = -1;
 
                     const char *base = strrchr(s_current_gpx_path, '/');
                     base = (base != NULL) ? (base + 1) : s_current_gpx_path;

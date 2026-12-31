@@ -18,7 +18,8 @@
 #include "app_sdcard.h"
 
 static const char *TAG = "CONFIG";
-#define CONFIG_TMP_PATH "/sdcard/config.json.tmp"
+#define CONFIG_TMP_PATH     "/sdcard/config.json.tmp"
+#define CONFIG_BAK_TMP_PATH "/sdcard/config.json.bak.tmp"
 
 app_config_t g_app_config;
 
@@ -285,6 +286,23 @@ bool app_config_read_sd_json(app_config_t *out_cfg)
     return parsed;
 }
 
+static void log_active_config(void)
+{
+    /* Пароли (wifi_passwd, ftp_passwd, webserver_passwd) намеренно не логируются */
+    ESP_LOGI(TAG, "Config active: module_id='%s', ssid='%s', ftp='%s:%u' (user='%s'), gps_send=%d, wifi_send=%d, ftp_beep=%d",
+             g_app_config.module_id, g_app_config.wifi_ssid,
+             g_app_config.ftp_address, (unsigned)g_app_config.ftp_port,
+             g_app_config.ftp_user, g_app_config.gps_send,
+             g_app_config.wifi_send, g_app_config.ftp_beep);
+    ESP_LOGI(TAG, "Config params: filesize=%lu, min_track_size=%lu, pdop_mask=%u, pacc_mask=%u, tz=%d, web_en=%d",
+             (unsigned long)g_app_config.filesize_limit,
+             (unsigned long)g_app_config.min_track_size,
+             (unsigned)g_app_config.pdop_mask,
+             (unsigned)g_app_config.pacc_mask,
+             (int)g_app_config.timezone_offset,
+             g_app_config.webserver_enable);
+}
+
 esp_err_t app_config_load(void)
 {
     app_config_t nvs_cfg;
@@ -300,6 +318,7 @@ esp_err_t app_config_load(void)
             ESP_LOGI(TAG, "No valid NVS config found. Primary initialization from SD card config.json...");
             g_app_config = sd_cfg;
             app_config_save_nvs();
+            log_active_config();
             return ESP_OK;
         } else {
             ESP_LOGE(TAG, "FATAL: Valid NVS config absent AND SD card config.json is unreadable/missing!");
@@ -324,7 +343,51 @@ esp_err_t app_config_load(void)
         ESP_LOGI(TAG, "SD config file unreadable/absent. Operating on valid NVS configuration.");
     }
 
+    log_active_config();
     return ESP_OK;
+}
+
+/* Копирование файла с fflush + fsync под уже захваченным g_sd_mutex */
+static bool copy_file_synced_locked(const char *src, const char *dst)
+{
+    FILE *in = fopen(src, "rb");
+    if (in == NULL) {
+        ESP_LOGE(TAG, "copy_file_synced: failed to open src '%s': errno=%d", src, errno);
+        return false;
+    }
+
+    FILE *out = fopen(dst, "wb");
+    if (out == NULL) {
+        ESP_LOGE(TAG, "copy_file_synced: failed to open dst '%s': errno=%d", dst, errno);
+        fclose(in);
+        return false;
+    }
+
+    char buf[512];
+    size_t r;
+    bool ok = true;
+    while ((r = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, r, out) != r) {
+            ok = false;
+            break;
+        }
+    }
+    if (ferror(in) != 0) {
+        ok = false;
+    }
+
+    int flush_ret = fflush(out);
+    int fd = fileno(out);
+    int sync_ret = (fd >= 0) ? fsync(fd) : -1;
+    int close_ret = fclose(out);
+    fclose(in);
+
+    if (!ok || flush_ret != 0 || sync_ret != 0 || close_ret != 0) {
+        ESP_LOGE(TAG, "copy_file_synced failed '%s' -> '%s' (errno=%d)", src, dst, errno);
+        unlink(dst);
+        return false;
+    }
+    return true;
 }
 
 esp_err_t app_config_save_json_file_only(const char *json_str)
@@ -441,18 +504,27 @@ esp_err_t app_config_save_json_file_only(const char *json_str)
         return ESP_FAIL;
     }
 
-    // 2. Перенос текущего config.json в .bak (если существует)
+    // 2. Создаём резервную копию текущего config.json КОПИРОВАНИЕМ (не удаляя рабочий файл!)
     struct stat st;
     if (stat(CONFIG_FILE_PATH, &st) == 0) {
-        if (app_sdcard_safe_rename(CONFIG_FILE_PATH, CONFIG_BACKUP_PATH) != ESP_OK) {
-            ESP_LOGW(TAG, "Failed to rotate old config to %s", CONFIG_BACKUP_PATH);
-        } else {
+        if (copy_file_synced_locked(CONFIG_FILE_PATH, CONFIG_BAK_TMP_PATH) &&
+            app_sdcard_safe_rename(CONFIG_BAK_TMP_PATH, CONFIG_BACKUP_PATH) == ESP_OK) {
             ESP_LOGI(TAG, "Backup created successfully at %s", CONFIG_BACKUP_PATH);
+        } else {
+            ESP_LOGW(TAG, "Failed to update backup at %s", CONFIG_BACKUP_PATH);
+            unlink(CONFIG_BAK_TMP_PATH);
         }
     }
 
     // 3. Атомарная замена config.json временным файлом
     esp_err_t ren_err = app_sdcard_safe_rename(CONFIG_TMP_PATH, CONFIG_FILE_PATH);
+
+    // 4. При сбое коммита проверяем, не исчез ли рабочий config.json, и восстанавливаем из .bak
+    if (ren_err != ESP_OK && stat(CONFIG_FILE_PATH, &st) != 0 && stat(CONFIG_BACKUP_PATH, &st) == 0) {
+        ESP_LOGW(TAG, "Restoring %s from backup %s after rename failure...", CONFIG_FILE_PATH, CONFIG_BACKUP_PATH);
+        copy_file_synced_locked(CONFIG_BACKUP_PATH, CONFIG_FILE_PATH);
+    }
+
     xSemaphoreGive(g_sd_mutex);
 
     if (ren_err != ESP_OK) {

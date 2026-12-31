@@ -386,8 +386,8 @@ static void test_tc13_build_cfg_nav5(void)
     uint8_t buf[48];
     uint8_t ck_a = 0, ck_b = 0;
 
-    // Случай 1: обе маски заданы (pdop_mask=25 -> PDOP 2.5, pacc_mask=50 м)
-    size_t len = ubx_build_cfg_nav5(buf, 25, 50);
+    // Случай 1: обе маски заданы (pdop_mask=8 -> в пакете 80 = PDOP 8.0, pacc_mask=20 м)
+    size_t len = ubx_build_cfg_nav5(buf, 8, 20);
     assert(len == 44);
     assert(buf[0] == UBX_SYNC_CHAR1 && buf[1] == UBX_SYNC_CHAR2);
     assert(buf[2] == UBX_CLASS_CFG && buf[3] == UBX_CFG_NAV5);
@@ -398,14 +398,14 @@ static void test_tc13_build_cfg_nav5(void)
 
     uint16_t pdop = (uint16_t)buf[6 + 14] | ((uint16_t)buf[6 + 15] << 8);
     uint16_t pacc = (uint16_t)buf[6 + 18] | ((uint16_t)buf[6 + 19] << 8);
-    assert(pdop == 25); // без двойного умножения на 10
-    assert(pacc == 50);
+    assert(pdop == 80); // 8 * 10 = 80 (PDOP 8.0)
+    assert(pacc == 20);
 
     ubx_calc_checksum(&buf[2], 4 + 36, &ck_a, &ck_b);
     assert(buf[42] == ck_a && buf[43] == ck_b);
 
     // Случай 2: только pdop_mask -> pAcc должен получить дефолт 100
-    len = ubx_build_cfg_nav5(buf, 30, 0);
+    len = ubx_build_cfg_nav5(buf, 3, 0);
     assert(len == 44);
     mask = (uint16_t)buf[6] | ((uint16_t)buf[7] << 8);
     pdop = (uint16_t)buf[6 + 14] | ((uint16_t)buf[6 + 15] << 8);
@@ -419,6 +419,12 @@ static void test_tc13_build_cfg_nav5(void)
     pdop = (uint16_t)buf[6 + 14] | ((uint16_t)buf[6 + 15] << 8);
     pacc = (uint16_t)buf[6 + 18] | ((uint16_t)buf[6 + 19] << 8);
     assert(mask == 0x0010 && pdop == 250 && pacc == 40);
+
+    // Случай 4: защита от переполнения uint16_t при умножении на 10
+    len = ubx_build_cfg_nav5(buf, 7000, 0);
+    assert(len == 44);
+    pdop = (uint16_t)buf[6 + 14] | ((uint16_t)buf[6 + 15] << 8);
+    assert(pdop == 65535);
 
     printf("[PASS] TC-13: ubx_build_cfg_nav5() posMask, pDop и pAcc\n");
 }
