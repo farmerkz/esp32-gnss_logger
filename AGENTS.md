@@ -46,19 +46,27 @@ esp32-gnss_logger/
 ├── AGENTS.md                       # This AI agent guide
 ├── README.md                       # User and architecture manual
 ├── CONFIG.md                       # config.json and NVS specification
+├── docs/
+│   └── openapi.yaml                # Formal REST API v1 specification (OpenAPI 3.0.3)
 ├── test_ubx_parser.c               # Host unit tests for UBX parser (14 test cases, GCC)
 ├── main/                           # Main firmware component
 │   ├── main.c                      # app_main() entry point, subsystem initialization
 │   ├── app_config.h / .c           # /sdcard/config.json reader (cJSON) and NVS fallback
 │   ├── app_sdcard.h / .c           # VFS FAT SPI SD, (.wk/.rd) folder layout, g_sd_mutex, dir summary
-│   ├── app_gnss.h / .c             # UART baud auto-detection, UBX config, and UTC time
+│   ├── app_gnss.h / .c             # UART baud auto-detection, UBX config, UTC time, 64-frame ring monitor
 │   ├── app_gpx.h / .c              # Incremental GPX writer and truncated-tag auto-repair
 │   ├── app_wigle.h / .c            # Wi-Fi scanning and Wigle CSV v1.4 writer
 │   ├── app_wifi.h / .c             # Wi-Fi Station driver management
 │   ├── app_ftp.h / .c              # BSD-socket FTP client uploading closed files from .rd
 │   ├── app_ota.h / .c              # Firmware OTA from SD/Web (esp_ota_ops + Rollback)
 │   ├── app_log_buffer.h / .c       # 24 KB DRAM ring log buffer (RFC 5424) and /sdcard/syslog.txt flush/download rotation
-│   ├── app_webserver.h / .c        # HTTP web server for diagnostics, settings, syslog download, and OTA (Basic Auth)
+│   ├── app_api.h / .c              # REST API v1 wildcard router, auth middleware, CORS, and concurrency locks
+│   ├── app_api_handlers.h          # Internal domain router contracts and shared REST API v1 helpers
+│   ├── app_api_system.c            # REST API v1 endpoints: system, health, status, OTA, and logs
+│   ├── app_api_gnss.c              # REST API v1 endpoints: GNSS telemetry, UBX ring monitor/poll, and GPX
+│   ├── app_api_network.c           # REST API v1 endpoints: Wi-Fi, Wigle, and FTP
+│   ├── app_api_storage.c           # REST API v1 endpoints: SD storage, file browser/streaming, and config
+│   ├── app_webserver.h / .c        # HTTP web server (6-tab UI + REST API v1 dispatch)
 │   └── app_buzzer.h / .c           # LEDC-based buzzer signaling driver
 └── components/
     └── ubx_parser/                 # Streaming FSM parser and generator for u-blox UBX packets
@@ -93,16 +101,23 @@ esp32-gnss_logger/
    - `app_ftp` does not control the Wi-Fi driver directly; it synchronizes via `g_network_event_group`.
 7. **OTA Safety and Backward Compatibility**:
    - When changing `config.json` format, NVS keys, or SD card directory layout, verify that OTA updates over previous versions will not trigger a bootloop.
+8. **REST API v1 Invariants (`app_api*.c`, `docs/openapi.yaml`)**:
+   - **Wildcard Routing**: `app_api_register_handlers()` registers 7 URI slots (`/api/v1` + `/api/v1/*` with `httpd_uri_match_wildcard`), dispatching to domain routers (`system`, `gnss`, `network`, `storage`) and returning `405 Method Not Allowed` with `Allow` header on unsupported methods.
+   - **Constant-Time Auth & CORS**: `app_api_check_auth()` validates `Basic` (`webuser:webpassword`), `Bearer` (`api_token`), or `X-API-Key` (`api_token`) via `ct_streq()`. `OPTIONS` preflight requests bypass auth (`204 No Content`). Common headers (`Cache-Control: no-store`, `X-API-Version: 1`, and CORS headers when `cors_origin` is non-empty) are set on every `/api/v1*` response.
+   - **Secret Masking**: `GET /api/v1/config` never returns plaintext secrets (`wifipasswd`, `ftppassword`, `webpassword`, `api_token`); it exposes `*_set` booleans. `PATCH /api/v1/config` ignores empty password strings, rejects modifications to `readonly_fields` (`403 READONLY_FIELD`), and clears `api_token` only when `""` is passed.
+   - **Locking & Streaming Safety**: File downloads (`GET /api/v1/files/{dir}/{filename}`) and syslog downloads (`GET /api/v1/logs/syslog`) acquire `s_sd_stream_sem` (`409 SD_STREAM_BUSY` if busy) and **never hold `g_sd_mutex` across `httpd_resp_send_chunk()`**. HTTP OTA (`POST /api/v1/ota/upload`) is guarded by `s_ota_sem` (`409 OTA_IN_PROGRESS`), and reboot/rollback scheduling is guarded by `s_reboot_sem`. Direct download/delete on `.wk` directories returns `403 FORBIDDEN_WORK_DIR`.
+   - **Non-Blocking Triggers & GNSS Ring Monitor**: `POST /api/v1/system/buzzer` uses an async FreeRTOS queue (`429 BUZZER_BUSY` on full queue); `POST /api/v1/gpx/rotate` and `POST /api/v1/ftp/sync` trigger non-blocking background actions (`202 Accepted`). `app_gnss.c` maintains an `APP_GNSS_MONITOR_RING_CAP = 64` RX/TX UBX frame ring buffer queried via `GET /api/v1/gnss/monitor` (`since_seq`, `limit`, `dir`).
 
 ---
 
 ## 5. Build, Unit Testing, and Flashing
 
 ### 5.1. Firmware Build (ESP-IDF)
-Run all `idf.py` commands after sourcing the ESP-IDF environment in `~/` or `~/.espressif/`:
+Run all `idf.py` commands after sourcing the ESP-IDF environment in `~/.espressif/`:
 ```bash
-# Activate current ESP-IDF v6.x environment
-. $(ls -d ~/.espressif/v*/esp-idf/export.sh | tail -n 1)
+# Activate ESP-IDF v6.1.1 environment (EIM activation script if installed, or export.sh)
+. /Users/andreyzolotnitskiy/.espressif/tools/activate_idf_v6.1.1.sh
+# Fallback: . $(ls -d ~/.espressif/v*/esp-idf/export.sh | tail -n 1)
 
 # Build project
 idf.py build
@@ -126,7 +141,7 @@ gcc -Icomponents/ubx_parser/include test_ubx_parser.c components/ubx_parser/ubx_
 1. **Documentation Updates & Language**: any change to config parameters, module APIs, or algorithms requires synchronously updating [README.md](README.md), [CONFIG.md](CONFIG.md), and this [AGENTS.md](AGENTS.md). Keep user-facing documentation ([README.md](README.md), [CONFIG.md](CONFIG.md), `scripts/README.md`) and code comments in Russian; keep agent files ([AGENTS.md](AGENTS.md)) in English.
 2. **Branching Strategy & GitHub MCP**:
    - Feature/fix/chore branches (`feat/...`, `fix/...`, `chore/...`) branch off `dev`.
-   - All GitHub operations (PRs, Issues, releases, branches, CI status) go through the `github-mcp-server` MCP server.
+   - All GitHub operations (PRs, Issues, releases, branches, CI status) go through the official Antigravity **GitHub** plugin (`gh` CLI via `/Users/andreyzolotnitskiy/.gemini/config/plugins/github/skills/github/scripts/gh`, following the `github` plugin skill).
 3. **Commits & Version Prediction (`git-release-workflow`)**:
    - `git commit` and `git push` are executed **only upon explicit user request**.
    - Before every commit, strictly follow the global `git-release-workflow` skill via `release-manager` MCP:
@@ -139,4 +154,5 @@ gcc -Icomponents/ubx_parser/include test_ubx_parser.c components/ubx_parser/ubx_
 Follow global delegation rules in `~/.gemini/config/rules/AGENTS.md`:
 - **Commits & releases** → `release-worker` (`git-release-workflow`, profile P5, `flash`).
 - **Builds, tests & code edits** → P4 subagent (`flash` for 1–2 files, `pro` for cross-module changes), `BypassSandbox: false`.
-- **Datasheet lookups** → `datasheet-worker` (`datasheet-librarian`, profile P3, `flash_lite`).
+- **Datasheet lookups** → `datasheet-worker` (`datasheet-librarian`, profile P3M, `flash_lite`, read-only CLI + MCP).
+- **GitHub operations** → official `github` plugin (`gh` CLI; short read-only checks directly or via P3 subagent, PRs/releases via `release-worker`, profile P5, `flash`).
