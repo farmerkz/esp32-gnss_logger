@@ -1,0 +1,2169 @@
+openapi: 3.0.3
+info:
+  title: ESP32 GNSS Logger & Wardriving API
+  version: 1.0.0
+  description: |
+    Модульный REST API v1 встроенного HTTP-сервера прошивки **ESP32 GNSS Logger & Wardriving** (ESP-IDF v6.x).
+
+    ### Аутентификация
+    Все запросы к `/api/v1` и `/api/v1/*` (кроме CORS preflight `OPTIONS`) требуют аутентификации по одной из настроенных схем:
+    - **HTTP Basic Auth** (`Authorization: Basic <base64(webuser:webpassword)>`) — активна при непустых `webuser` и `webpassword`.
+    - **HTTP Bearer** (`Authorization: Bearer <api_token>`) — активна при непустом `api_token`.
+    - **API Key** (`X-API-Key: <api_token>`) — активна при непустом `api_token`.
+
+    Сравнение учётных данных выполняется за константное время (`ct_streq`). При ошибке возвращается `401 Unauthorized` с заголовком `WWW-Authenticate: Basic realm="ESP32 GNSS Logger"`.
+
+    ### CORS и общие заголовки
+    Каждый ответ `/api/v1` и `/api/v1/*` содержит `Cache-Control: no-store` и `X-API-Version: 1`.
+    Если в конфигурации задан непустой `cors_origin`, добавляются заголовки `Access-Control-Allow-Origin`, `Access-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, X-Requested-With`, `Access-Control-Expose-Headers: Content-Disposition, X-Log-Source, X-API-Version` (и `Vary: Origin`, если `cors_origin != "*"`).
+    Preflight-запросы `OPTIONS` на `/api/v1` и любой путь `/api/v1/*` обрабатываются без аутентификации (`security: []`) и возвращают `204 No Content`.
+
+    ### Общие коды маршрутизатора
+    - Любой неразрешённый HTTP-метод для существующего пути возвращает `405 Method Not Allowed` (`METHOD_NOT_ALLOWED`) с заголовком `Allow`.
+    - Несуществующий путь под `/api/v1/*` возвращает `404 Not Found` (`NOT_FOUND`).
+
+servers:
+  - url: http://esp32-gnss.local
+    description: mDNS-имя устройства в локальной сети
+  - url: http://{device_ip}
+    description: Локальный IP-адрес ESP32 (STA)
+    variables:
+      device_ip:
+        default: 192.168.1.100
+        description: IPv4-адрес устройства, полученный по DHCP
+
+tags:
+  - name: System
+    description: Индекс API, здоровье, сводная телеметрия, информация об устройстве, перезагрузка и зуммер
+  - name: GNSS
+    description: Статус u-blox GNSS (PVT, DOP, MON-VER, статистика UART) и онлайн-монитор UBX-кадров
+  - name: GPX
+    description: Состояние активного GPX-писателя и принудительная ротация трека
+  - name: Network
+    description: Состояние Wi-Fi Station, сканера Wigle CSV v1.4 и клиента FTP
+  - name: Storage
+    description: Информация о SPI SD-карте, листинг, скачивание и удаление файлов (`.rd`, `.sd`, `.wk`)
+  - name: Config
+    description: Чтение маскированной конфигурации, обновление `/sdcard/config.json` и сброс настроек
+  - name: OTA
+    description: Состояние разделов OTA, загрузка прошивки `.bin`, подтверждение и откат (Rollback)
+  - name: Logs
+    description: Потоковое чтение кольцевого DRAM-журнала (24 КБ) и выгрузка `/sdcard/syslog.txt`
+
+security:
+  - BasicAuth: []
+  - BearerAuth: []
+  - ApiKeyAuth: []
+
+paths:
+  /api/v1:
+    get:
+      tags: [System]
+      operationId: getApiIndex
+      summary: Метаданные API v1 и карта эндпоинтов
+      description: Возвращает версию API, версию и дату сборки прошивки, module_id и сгруппированный список доступных эндпоинтов.
+      responses:
+        '200':
+          description: Индекс REST API v1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiIndexResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+    options:
+      tags: [System]
+      operationId: preflightApiV1
+      summary: CORS preflight для /api/v1 (и любого /api/v1/*)
+      description: Обработка CORS preflight-запроса. Проходит без аутентификации для `/api/v1` и любого пути `/api/v1/*`.
+      security: []
+      responses:
+        '204':
+          description: Preflight-ответ без тела с CORS-заголовками
+
+  /api/v1/health:
+    get:
+      tags: [System]
+      operationId: getHealth
+      summary: Проверка доступности устройства (healthcheck)
+      description: Лёгкий эндпоинт проверки работоспособности HTTP-сервера и текущего uptime.
+      responses:
+        '200':
+          description: Устройство работает штатно
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/status:
+    get:
+      tags: [System]
+      operationId: getStatus
+      summary: Сводный статус всех подсистем (Дашборд)
+      description: Возвращает чек-лист оборудования, память heap, причину сброса и агрегированное состояние GNSS, Wi-Fi, SD-карты, FTP и OTA.
+      responses:
+        '200':
+          description: Сводная телеметрия устройства
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/system/info:
+    get:
+      tags: [System]
+      operationId: getSystemInfo
+      summary: Аппаратная и системная информация ESP32
+      description: Возвращает сведения о кристалле ESP32, версии ESP-IDF и прошивки, свободном heap и разделах OTA (running/next).
+      responses:
+        '200':
+          description: Информация о системе и разделах
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SystemInfoResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/system/reboot:
+    post:
+      tags: [System]
+      operationId: rebootSystem
+      summary: Безопасная отложенная перезагрузка устройства
+      description: Планирует `app_system_safe_reboot()` через 1000 мс (остановка писателей и FTP, сброс/закрытие файлов и размонтирование SD). Повторные вызовы до перезагрузки игнорируются защитным семафором.
+      responses:
+        '202':
+          description: Перезагрузка запланирована
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RebootAcceptedResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/system/buzzer:
+    post:
+      tags: [System]
+      operationId: triggerBuzzer
+      summary: Воспроизведение звукового сигнала на зуммере (LEDC)
+      description: Ставит в асинхронную очередь либо системный паттерн (`sound`), либо произвольный тон (`freq_hz`, `duration_ms`). Максимальный размер тела — 512 байт.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BuzzerRequest'
+            examples:
+              preset:
+                summary: Предустановленный сигнал
+                value:
+                  sound: ftp_success
+              tone:
+                summary: Пользовательский тон
+                value:
+                  freq_hz: 1500
+                  duration_ms: 250
+      responses:
+        '202':
+          description: Сигнал поставлен в очередь воспроизведения
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          description: Очередь зуммера переполнена (`BUZZER_BUSY`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/ota:
+    get:
+      tags: [OTA]
+      operationId: getOtaStatus
+      summary: Состояние разделов OTA и последнего обновления
+      description: Возвращает метаданные активного (`running`) и следующего (`next`) разделов OTA, флаг `pending_verify`, возможность отката и статус последнего обновления.
+      responses:
+        '200':
+          description: Информация о состоянии OTA
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OtaStatusResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/ota/upload:
+    post:
+      tags: [OTA]
+      operationId: uploadOtaFirmware
+      summary: Загрузка новой прошивки (.bin) по HTTP
+      description: |
+        Принимает бинарный образ прошивки ESP32 (`application/octet-stream`), проверяет магический байт `0xE9`, размер раздела и SHA-256.
+        При `reboot=true` (по умолчанию) планирует безопасную перезагрузку через 3000 мс и возвращает `202 Accepted`. При `reboot=false` (или `0`) записывает образ, переключает загрузочный раздел и возвращает `200 OK` без перезагрузки.
+      parameters:
+        - name: reboot
+          in: query
+          required: false
+          description: Перезагрузить устройство автоматически после успешной прошивки (`false` или `0` отключает перезагрузку).
+          schema:
+            type: string
+            enum: ['true', 'false', '1', '0']
+            default: 'true'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: Прошивка записана и установлена загрузочной без автоматической перезагрузки (`reboot=false`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OtaUploadResponse'
+        '202':
+          description: Прошивка записана, запланирована перезагрузка (`reboot=true`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OtaUploadResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/ota/confirm:
+    post:
+      tags: [OTA]
+      operationId: confirmOtaFirmware
+      summary: Подтвердить текущую OTA-прошивку (снять PENDING_VERIFY)
+      description: Помечает текущий запущенный образ как валидный (`app_ota_mark_valid`), отменяя автоматический откат при следующей перезагрузке.
+      responses:
+        '200':
+          description: Прошивка подтверждена
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OtaConfirmResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/ota/rollback:
+    post:
+      tags: [OTA]
+      operationId: rollbackOtaFirmware
+      summary: Откат прошивки на предыдущий валидный OTA-раздел
+      description: Проверяет `esp_ota_check_rollback_is_possible()`, безопасно закрывает SD-файлы через `app_system_prepare_reboot()` и выполняет откат через 1000 мс.
+      responses:
+        '202':
+          description: Откат OTA запланирован
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RebootAcceptedResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/logs/live:
+    get:
+      tags: [Logs]
+      operationId: getLiveLogs
+      summary: Чтение кольцевого DRAM-буфера логов (24 КБ)
+      description: Потоково отдаёт содержимое оперативного кольцевого буфера системных логов в формате RFC 5424 (`text/plain`).
+      responses:
+        '200':
+          description: Поток строк системного лога из DRAM
+          content:
+            text/plain:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags: [Logs]
+      operationId: clearLiveLogs
+      summary: Очистка кольцевого DRAM-буфера логов
+      description: Очищает оперативный буфер логов в DRAM (файл `/sdcard/syslog.txt` на SD-карте не удаляется).
+      responses:
+        '204':
+          description: Буфер логов очищен
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/logs/syslog:
+    get:
+      tags: [Logs]
+      operationId: downloadSyslog
+      summary: Выгрузка системного журнала (SD syslog.txt или DRAM fallback)
+      description: |
+        Захватывает слот потоковой передачи SD (`s_sd_stream_sem`). При наличии `/sdcard/syslog.txt` атомарно переносит его во временный снимок, открывает новый `syslog.txt` и стримит снимок чанками (без удержания `g_sd_mutex` на время сетевой отправки).
+        Если SD-карта недоступна или файл ещё не создан, выполняет fallback-стриминг из DRAM-буфера (`X-Log-Source: dram`).
+      responses:
+        '200':
+          description: Файл системного журнала
+          headers:
+            Content-Disposition:
+              description: Имя скачиваемого файла (например, `attachment; filename="syslog-01-20260727_120000.log"`)
+              schema:
+                type: string
+            X-Log-Source:
+              description: Источник лога (`sdcard` или `dram`)
+              schema:
+                type: string
+                enum: [sdcard, dram]
+          content:
+            text/plain:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/gnss:
+    get:
+      tags: [GNSS]
+      operationId: getGnssStatus
+      summary: Текущие навигационные данные GNSS (PVT, DOP, MON-VER, UART)
+      description: Возвращает последний снимок `UBX-NAV-PVT`, валидность 3D-фикса (возраст <= 5000 мс), коэффициенты `UBX-NAV-DOP`, параметры UART, версию модуля `UBX-MON-VER` и счётчики обмена.
+      responses:
+        '200':
+          description: Состояние GNSS-приёмника
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GnssResponse'
+              example:
+                has_pvt: true
+                fix_valid: true
+                fix_type: 3
+                num_sv: 11
+                lat: 56.8389261
+                lon: 60.6057025
+                alt_msl_m: 254.3
+                alt_ellipsoid_m: 241.8
+                h_acc_m: 1.42
+                v_acc_m: 2.15
+                speed_kmh: 34.56
+                heading_deg: 127.45
+                i_tow_ms: 412345000
+                last_pvt_age_ms: 180
+                utc_time: '2026-07-27T07:06:09Z'
+                dop:
+                  g: 1.85
+                  p: 1.52
+                  t: 0.94
+                  v: 1.21
+                  h: 0.92
+                  n: 0.65
+                  e: 0.66
+                uart:
+                  baudrate: 115200
+                  ubx_mode: true
+                  initialized: true
+                mon_ver:
+                  available: true
+                  sw_version: ROM CORE 3.01 (107888)
+                  hw_version: '00080000'
+                rx_stats:
+                  rx_bytes_total: 158420
+                  tx_bytes_total: 384
+                  rx_frames_total: 1620
+                  tx_frames_total: 14
+                  pvt_cnt: 810
+                  dop_cnt: 805
+                  ack_cnt: 5
+                  nak_cnt: 0
+                  mon_ver_cnt: 1
+                  other_cnt: 0
+                  err_cnt: 0
+                  has_last_rx: true
+                  has_last_tx: true
+                  has_last_pvt: true
+                  last_rx_age_ms: 180
+                  last_tx_age_ms: 45200
+                  last_pvt_age_ms: 180
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/gnss/monitor:
+    get:
+      tags: [GNSS]
+      operationId: getGnssMonitor
+      summary: Онлайн-монитор UBX-кадров (кольцевой буфер RX/TX на 64 записи)
+      description: Возвращает события приёма/передачи UBX-кадров с `seq > since_seq`, фильтр по направлению и агрегированную статистику UART.
+      parameters:
+        - name: since_seq
+          in: query
+          required: false
+          description: Вернуть только кадры с `seq` строго больше указанного значения (`0` — весь буфер).
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          required: false
+          description: Максимальное число возвращаемых кадров (`1..64`).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 64
+            default: 32
+        - name: dir
+          in: query
+          required: false
+          description: Фильтр направления кадров (`all`, `rx`, `tx`).
+          schema:
+            type: string
+            enum: [all, rx, tx]
+            default: all
+      responses:
+        '200':
+          description: Снимок кольцевого буфера UBX-монитора
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GnssMonitorResponse'
+              example:
+                baudrate: 115200
+                ubx_mode: true
+                latest_seq: 128
+                dropped_before_seq: 64
+                mon_ver:
+                  available: true
+                  sw_version: ROM CORE 3.01 (107888)
+                  hw_version: '00080000'
+                stats:
+                  rx_bytes_total: 12840
+                  tx_bytes_total: 120
+                  rx_frames_total: 125
+                  tx_frames_total: 3
+                  pvt_cnt: 62
+                  dop_cnt: 61
+                  ack_cnt: 2
+                  nak_cnt: 0
+                  mon_ver_cnt: 1
+                  other_cnt: 0
+                  err_cnt: 0
+                  has_last_rx: true
+                  has_last_tx: true
+                  has_last_pvt: true
+                  last_rx_age_ms: 95
+                  last_tx_age_ms: 3400
+                  last_pvt_age_ms: 95
+                frames:
+                  - seq: 127
+                    uptime_ms: 64120
+                    dir: tx
+                    msg_class: 10
+                    msg_id: 4
+                    name: MON-VER
+                    status: ok
+                    payload_len: 0
+                    preview_hex: ''
+                  - seq: 128
+                    uptime_ms: 64145
+                    dir: rx
+                    msg_class: 10
+                    msg_id: 4
+                    name: MON-VER
+                    status: ok
+                    payload_len: 70
+                    preview_hex: 52 4F 4D 20 43 4F 52 45 20 33 2E 30 31 20 28 31
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags: [GNSS]
+      operationId: clearGnssMonitor
+      summary: Очистка кольцевого буфера монитора GNSS
+      description: Очищает накопленные события UBX-монитора без сброса монотонного счётчика `seq`.
+      responses:
+        '204':
+          description: Буфер монитора очищен
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/gnss/poll:
+    post:
+      tags: [GNSS]
+      operationId: pollGnssUbx
+      summary: Отправка безопасного read-only UBX Poll-запроса
+      description: Отправляет в GNSS-приёмник UBX Poll-кадр для получения метаданных или внеочередного навигационного сообщения (`mon-ver`, `nav-pvt`, `nav-dop`). Максимальный размер тела — 256 байт.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GnssPollRequest'
+            example:
+              message: mon-ver
+      responses:
+        '202':
+          description: UBX Poll-запрос отправлен в UART
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedResponse'
+              example:
+                status: accepted
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/gpx:
+    get:
+      tags: [GPX]
+      operationId: getGpxStats
+      summary: Статистика активного GPX-писателя
+      description: Возвращает имя и размер текущего файла в `/sdcard/gps.wk`, количество записанных точек, пропуски (нет фикса / дубликаты `iTOW`), ошибки I/O и число ротаций.
+      responses:
+        '200':
+          description: Статистика GPX-писателя
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GpxStatsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/gpx/rotate:
+    post:
+      tags: [GPX]
+      operationId: rotateGpxFile
+      summary: Принудительная ротация активного GPX-файла
+      description: Инициирует неблокирующее закрытие текущего файла в `gps.wk` (с дозаписью закрывающих тегов и `fsync`) и перенос его в `gps.rd` для последующей отправки по FTP.
+      responses:
+        '202':
+          description: Запрос на ротацию GPX принят
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedMessageResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/wifi:
+    get:
+      tags: [Network]
+      operationId: getWifiStatus
+      summary: Состояние Wi-Fi Station FSM
+      description: Возвращает состояние конечного автомата Wi-Fi (`idle`, `connecting`, `connected`, `locked`), сетевые параметры (IP, маска, шлюз), RSSI, канал, BSSID и биты `g_network_event_group`.
+      responses:
+        '200':
+          description: Статус Wi-Fi подключения
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WifiStatusResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/wigle:
+    get:
+      tags: [Network]
+      operationId: getWigleStats
+      summary: Статистика сканера Wi-Fi и писателя Wigle CSV v1.4
+      description: Возвращает режим работы сканера (`active`, `paused`, `backoff`), текущий активный файл в `wifi.wk`, число строк, количество найденных точек и ротации.
+      responses:
+        '200':
+          description: Статистика Wigle-сканера
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WigleStatsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/ftp:
+    get:
+      tags: [Network]
+      operationId: getFtpStatus
+      summary: Состояние FTP-клиента и очередь готовых файлов в `.rd`
+      description: Возвращает статус занятости, статистику последней и всех сессий FTP, настройки сервера (`gps_send`, `wifi_send`, `server`, `port`) и число файлов в `gps.rd`/`wifi.rd`.
+      responses:
+        '200':
+          description: Статус FTP-подсистемы
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FtpStatusResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/ftp/sync:
+    post:
+      tags: [Network]
+      operationId: triggerFtpSync
+      summary: Неблокирующий запуск сессии выгрузки файлов на FTP
+      description: Инициирует немедленную отправку накопленных файлов из `gps.rd` и `wifi.rd` на FTP-сервер при активном Wi-Fi и смонтированной SD-карте.
+      responses:
+        '202':
+          description: Синхронизация FTP запущена
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedMessageResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/storage:
+    get:
+      tags: [Storage]
+      operationId: getStorageInfo
+      summary: Информация о SD-карте и счётчики файлов по каталогам
+      description: Возвращает статус монтирования SD-карты; при смонтированной карте включает объём, имя карты, размер сектора, частоту SPI и число файлов в каждом из 6 каталогов (`.wk`/`.rd`/`.sd`).
+      responses:
+        '200':
+          description: Метаданные SD-хранилища
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StorageInfoResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /api/v1/files:
+    get:
+      tags: [Storage]
+      operationId: listFiles
+      summary: Постраничный список файлов в каталоге SD-карты
+      description: Возвращает страницу файлов из одного из разрешённых каталогов (`gps.wk`, `gps.rd`, `gps.sd`, `wifi.wk`, `wifi.rd`, `wifi.sd`) с размером, временем модификации (UTC) и флагом активного файла.
+      parameters:
+        - name: dir
+          in: query
+          required: true
+          description: Имя каталога на SD-карте.
+          schema:
+            $ref: '#/components/schemas/StorageDirAll'
+        - name: limit
+          in: query
+          required: false
+          description: Количество записей на странице (`1..100`).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: offset
+          in: query
+          required: false
+          description: Смещение от начала списка.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: Список файлов в каталоге
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FilesListResponse'
+              example:
+                dir: gps.rd
+                offset: 0
+                limit: 50
+                total: 2
+                has_more: false
+                files:
+                  - name: gps-2026-07-27_070609-01.gpx
+                    size_bytes: 184320
+                    mtime_utc: '2026-07-27T07:45:12Z'
+                    active: false
+                  - name: gps-2026-07-27_081000-01.gpx
+                    size_bytes: 54120
+                    mtime_utc: '2026-07-27T08:30:00Z'
+                    active: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/files/{dir}/{filename}:
+    parameters:
+      - name: dir
+        in: path
+        required: true
+        description: Разрешённый каталог для чтения/удаления (`.wk` запрещены — возвращается `403 FORBIDDEN_WORK_DIR`).
+        schema:
+          $ref: '#/components/schemas/StorageDirRw'
+      - name: filename
+        in: path
+        required: true
+        description: Безопасное имя файла в ASCII (длина `1..128`, запрещены `/`, `\`, `..`, `%`, `"`, `;`).
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+    get:
+      tags: [Storage]
+      operationId: downloadFile
+      summary: Потоковое скачивание файла из `.rd` или `.sd`
+      description: Потоково отдаёт файл чанками по 2048 байт (не удерживая `g_sd_mutex` во время сетевого I/O). Прямое скачивание из `.wk` запрещено (`403`).
+      responses:
+        '200':
+          description: Содержимое файла
+          headers:
+            Content-Disposition:
+              description: Заголовок вложения с именем файла
+              schema:
+                type: string
+          content:
+            application/gpx+xml:
+              schema:
+                type: string
+            text/csv:
+              schema:
+                type: string
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    delete:
+      tags: [Storage]
+      operationId: deleteFile
+      summary: Удаление файла из `.rd` или `.sd`
+      description: Удаляет файл с SD-карты. Удаление из `.wk` запрещено (`403`), удаление из `.rd` во время активной FTP-выгрузки блокируется (`409 FTP_BUSY`).
+      responses:
+        '204':
+          description: Файл удалён
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/config:
+    get:
+      tags: [Config]
+      operationId: getConfig
+      summary: Получение маскированной конфигурации (active, saved, defaults)
+      description: Возвращает активную конфигурацию из RAM/NVS (`active`), сохранённую на SD (`saved` или `null`) и значения по умолчанию (`defaults`). Секреты (`wifipasswd`, `ftppassword`, `webpassword`, `api_token`) никогда не возвращаются в открытом виде — вместо них присутствуют булевы флаги `*_set`.
+      responses:
+        '200':
+          description: Конфигурация с маскированными секретами
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigGetResponse'
+              example:
+                active:
+                  ssid: MyWiFiAP
+                  wifipasswd_set: true
+                  ftpaddress: 192.168.1.100
+                  ftpuser: ftpuser
+                  ftppassword_set: true
+                  ftpport: 21
+                  filesize: 1000000
+                  gpssend: true
+                  wifisend: true
+                  ftpbeep: true
+                  moduleid: '01'
+                  paccmask: 0
+                  pdopmask: 0
+                  timezone: 5
+                  min_track_size: 1000
+                  webserverenable: true
+                  webuser: admin
+                  webpassword_set: true
+                  api_token_set: true
+                  cors_origin: '*'
+                saved:
+                  ssid: MyWiFiAP
+                  wifipasswd_set: true
+                  ftpaddress: 192.168.1.100
+                  ftpuser: ftpuser
+                  ftppassword_set: true
+                  ftpport: 21
+                  filesize: 1000000
+                  gpssend: true
+                  wifisend: true
+                  ftpbeep: true
+                  moduleid: '01'
+                  paccmask: 0
+                  pdopmask: 0
+                  timezone: 5
+                  min_track_size: 1000
+                  webserverenable: true
+                  webuser: admin
+                  webpassword_set: true
+                  api_token_set: true
+                  cors_origin: '*'
+                defaults:
+                  ssid: ssid
+                  wifipasswd_set: true
+                  ftpaddress: 192.168.168.100
+                  ftpuser: ftpuser
+                  ftppassword_set: true
+                  ftpport: 21
+                  filesize: 1000000
+                  gpssend: true
+                  wifisend: true
+                  ftpbeep: false
+                  moduleid: '00'
+                  paccmask: 0
+                  pdopmask: 0
+                  timezone: 5
+                  min_track_size: 1000
+                  webserverenable: false
+                  webuser: ''
+                  webpassword_set: false
+                  api_token_set: false
+                  cors_origin: ''
+                reboot_required: false
+                readonly_fields:
+                  - ssid
+                  - ftpaddress
+                  - ftpuser
+                  - webuser
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    patch:
+      tags: [Config]
+      operationId: patchConfig
+      summary: Частичное обновление `/sdcard/config.json` (применяется после перезагрузки)
+      description: |
+        Обновляет параметры конфигурации в `/sdcard/config.json` (с атомарной записью и резервной копией `config.json.bak`). Оперативная конфигурация `g_app_config` и NVS текущего сеанса не меняются до перезагрузки.
+        - Поля `ssid`, `ftpaddress`, `ftpuser`, `webuser` доступны только для чтения (попытка передать другое значение возвращает `403 READONLY_FIELD`).
+        - Пароли `wifipasswd`, `ftppassword`, `webpassword` обновляются только при передаче непустой строки; пустая строка игнорируется.
+        - Поле `api_token` принимает пустую строку `""` для отключения Bearer/`X-API-Key` авторизации.
+        - Максимальный размер тела запроса — 4096 байт.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigPatchRequest'
+      responses:
+        '200':
+          description: Конфигурация сохранена в `/sdcard/config.json`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigMutationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /api/v1/config/reset:
+    post:
+      tags: [Config]
+      operationId: resetConfig
+      summary: Сброс конфигурации на значения по умолчанию (с сохранением доступа)
+      description: Сбрасывает параметры на SD-карте к значениям по умолчанию, сохраняя критические параметры подключения и доступа (`ssid`, `wifipasswd`, `ftpaddress`, `ftpuser`, `ftppassword`, `webserverenable`, `webuser`, `webpassword`, `api_token`, `cors_origin`).
+      responses:
+        '200':
+          description: Конфигурация сброшена в `/sdcard/config.json`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigMutationResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+components:
+  securitySchemes:
+    BasicAuth:
+      type: http
+      scheme: basic
+      description: HTTP Basic Authentication (`webuser:webpassword` из `config.json`)
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: Bearer-токен из поля `api_token` конфигурации
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: API-ключ из поля `api_token` конфигурации, передаваемый в заголовке `X-API-Key`
+
+  responses:
+    BadRequest:
+      description: Ошибка валидации запроса (`EMPTY_BODY`, `INVALID_JSON`, `INVALID_ARG`, `INVALID_PARAM`, `MISSING_DIR`, `INVALID_DIR`, `INVALID_FILENAME`, `VALIDATION_ERROR`, `EMPTY_IMAGE`, `INVALID_IMAGE_HEADER`, `OTA_VALIDATION_FAILED`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    Unauthorized:
+      description: Требуется аутентификация (`UNAUTHORIZED`)
+      headers:
+        WWW-Authenticate:
+          description: Схема аутентификации Basic
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    Forbidden:
+      description: Операция запрещена (`FORBIDDEN_WORK_DIR`, `READONLY_FIELD`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    NotFound:
+      description: Ресурс не найден (`NOT_FOUND`, `FILE_NOT_FOUND`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    MethodNotAllowed:
+      description: HTTP-метод не поддерживается эндпоинтом (`METHOD_NOT_ALLOWED`)
+      headers:
+        Allow:
+          description: Список разрешённых HTTP-методов
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    Conflict:
+      description: Конфликт состояния ресурса (`OTA_IN_PROGRESS`, `ROLLBACK_UNAVAILABLE`, `SD_STREAM_BUSY`, `GPX_NOT_ACTIVE`, `FTP_BUSY`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    PayloadTooLarge:
+      description: Превышен допустимый размер тела запроса (`PAYLOAD_TOO_LARGE`, `IMAGE_TOO_LARGE`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    InternalError:
+      description: Внутренняя ошибка сервера (`INTERNAL_ERROR`, `NO_MEM`, `BUZZER_ERROR`, `NO_OTA_PARTITION`, `OTA_*`, `SYSLOG_*`, `GNSS_POLL_FAILED`, `GPX_ROTATE_FAILED`, `FTP_SYNC_FAILED`, `DIR_OPEN_FAILED`, `DELETE_FAILED`, `CONFIG_SAVE_FAILED`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    ServiceUnavailable:
+      description: Подсистема недоступна (`SD_UNAVAILABLE`, `GNSS_UNAVAILABLE`, `WIFI_DISCONNECTED`, `FTP_UNAVAILABLE`, `BUZZER_UNAVAILABLE`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+
+  schemas:
+    ApiError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              example: INVALID_PARAM
+            message:
+              type: string
+              example: Invalid request parameter
+
+    AcceptedResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [accepted]
+
+    AcceptedMessageResponse:
+      type: object
+      required: [status, message]
+      properties:
+        status:
+          type: string
+          enum: [accepted]
+        message:
+          type: string
+
+    RebootAcceptedResponse:
+      type: object
+      required: [status, delay_ms, message]
+      properties:
+        status:
+          type: string
+          enum: [accepted]
+        delay_ms:
+          type: integer
+          example: 1000
+        message:
+          type: string
+          example: Reboot scheduled
+
+    ApiIndexResponse:
+      type: object
+      required: [api_version, fw_version, build_date, module_id, endpoints]
+      properties:
+        api_version:
+          type: string
+          example: '1'
+        fw_version:
+          type: string
+        build_date:
+          type: string
+        module_id:
+          type: string
+        endpoints:
+          type: object
+          required: [system, gnss, network, storage]
+          properties:
+            system:
+              type: array
+              items:
+                type: string
+            gnss:
+              type: array
+              items:
+                type: string
+            network:
+              type: array
+              items:
+                type: string
+            storage:
+              type: array
+              items:
+                type: string
+
+    HealthResponse:
+      type: object
+      required: [status, fw_version, uptime_sec]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        fw_version:
+          type: string
+        uptime_sec:
+          type: integer
+          format: int64
+
+    StatusResponse:
+      type: object
+      required:
+        - fw_version
+        - build_date
+        - module_id
+        - uptime_sec
+        - heap_free_bytes
+        - heap_min_free_bytes
+        - reset_reason
+        - checklist
+        - gnss
+        - wifi
+        - storage
+        - ftp
+        - ota
+      properties:
+        fw_version:
+          type: string
+        build_date:
+          type: string
+        module_id:
+          type: string
+        uptime_sec:
+          type: integer
+          format: int64
+        heap_free_bytes:
+          type: integer
+          format: int64
+        heap_min_free_bytes:
+          type: integer
+          format: int64
+        reset_reason:
+          type: string
+        checklist:
+          type: object
+          required: [nvs_ok, wifi_ok, sd_ok, gnss_ok]
+          properties:
+            nvs_ok:
+              type: boolean
+            wifi_ok:
+              type: boolean
+            sd_ok:
+              type: boolean
+            gnss_ok:
+              type: boolean
+        gnss:
+          type: object
+          required: [fix_valid, lat, lon, sats, num_sv, baudrate, last_pvt_age_ms]
+          properties:
+            fix_valid:
+              type: boolean
+            lat:
+              type: number
+              format: double
+            lon:
+              type: number
+              format: double
+            sats:
+              type: integer
+            num_sv:
+              type: integer
+            baudrate:
+              type: integer
+            last_pvt_age_ms:
+              type: integer
+              nullable: true
+        wifi:
+          type: object
+          required: [connected, rssi_dbm, ip]
+          properties:
+            connected:
+              type: boolean
+            rssi_dbm:
+              type: integer
+            ip:
+              type: string
+        storage:
+          type: object
+          required: [mounted, free_bytes, total_bytes, gps_rd_count, wifi_rd_count]
+          properties:
+            mounted:
+              type: boolean
+            free_bytes:
+              type: integer
+              format: int64
+            total_bytes:
+              type: integer
+              format: int64
+            gps_rd_count:
+              type: integer
+            wifi_rd_count:
+              type: integer
+        ftp:
+          type: object
+          required: [busy, last_uploaded_count, last_failed_count, last_error]
+          properties:
+            busy:
+              type: boolean
+            last_uploaded_count:
+              type: integer
+            last_failed_count:
+              type: integer
+            last_error:
+              type: string
+        ota:
+          type: object
+          required: [source, download_ok, first_boot_ok, pending_verify, rollback_possible, error_msg, in_progress]
+          properties:
+            source:
+              type: string
+              enum: [none, sd, web]
+            download_ok:
+              type: boolean
+            first_boot_ok:
+              type: boolean
+            pending_verify:
+              type: boolean
+            rollback_possible:
+              type: boolean
+            error_msg:
+              type: string
+            in_progress:
+              type: boolean
+
+    PartitionInfo:
+      type: object
+      required: [label, address, size]
+      properties:
+        label:
+          type: string
+          example: ota_0
+        address:
+          type: integer
+          format: int64
+        size:
+          type: integer
+          format: int64
+        ota_state:
+          type: string
+          enum: [new, pending_verify, valid, invalid, aborted, undefined]
+        version:
+          type: string
+        date:
+          type: string
+        time:
+          type: string
+        project_name:
+          type: string
+
+    SystemInfoResponse:
+      type: object
+      required:
+        - chip
+        - idf_version
+        - fw_version
+        - build_date
+        - module_id
+        - reset_reason
+        - uptime_sec
+        - heap_free_bytes
+        - heap_min_free_bytes
+        - partitions
+      properties:
+        chip:
+          type: object
+          required: [model, cores, revision, features]
+          properties:
+            model:
+              type: string
+              enum: [ESP32, ESP32-S2, ESP32-S3, ESP32-C3, unknown]
+            cores:
+              type: integer
+            revision:
+              type: integer
+            features:
+              type: integer
+              format: int64
+        idf_version:
+          type: string
+        fw_version:
+          type: string
+        build_date:
+          type: string
+        module_id:
+          type: string
+        reset_reason:
+          type: string
+        uptime_sec:
+          type: integer
+          format: int64
+        heap_free_bytes:
+          type: integer
+          format: int64
+        heap_min_free_bytes:
+          type: integer
+          format: int64
+        partitions:
+          type: object
+          required: [running, next, rollback_possible]
+          properties:
+            running:
+              $ref: '#/components/schemas/PartitionInfo'
+            next:
+              allOf:
+                - $ref: '#/components/schemas/PartitionInfo'
+              nullable: true
+            rollback_possible:
+              type: boolean
+
+    BuzzerRequest:
+      oneOf:
+        - type: object
+          required: [sound]
+          additionalProperties: false
+          properties:
+            sound:
+              type: string
+              enum: [startup, file_rotate, ftp_success]
+        - type: object
+          required: [freq_hz, duration_ms]
+          additionalProperties: false
+          properties:
+            freq_hz:
+              type: integer
+              description: Частота звука (`0` для паузы или `100..10000` Гц)
+              minimum: 0
+              maximum: 10000
+            duration_ms:
+              type: integer
+              minimum: 1
+              maximum: 2000
+
+    OtaStatusResponse:
+      type: object
+      required: [running, next, rollback_possible, pending_verify, in_progress, last_update]
+      properties:
+        running:
+          allOf:
+            - $ref: '#/components/schemas/PartitionInfo'
+          nullable: true
+        next:
+          allOf:
+            - $ref: '#/components/schemas/PartitionInfo'
+          nullable: true
+        rollback_possible:
+          type: boolean
+        pending_verify:
+          type: boolean
+        in_progress:
+          type: boolean
+        last_update:
+          type: object
+          required: [source, download_ok, first_boot_ok, error_msg]
+          properties:
+            source:
+              type: string
+              enum: [none, sd, web]
+            download_ok:
+              type: boolean
+            first_boot_ok:
+              type: boolean
+            error_msg:
+              type: string
+
+    OtaUploadResponse:
+      type: object
+      required: [status, partition, bytes_written, reboot_scheduled]
+      properties:
+        status:
+          type: string
+          enum: [accepted, ok]
+        partition:
+          type: string
+        bytes_written:
+          type: integer
+          format: int64
+        reboot_scheduled:
+          type: boolean
+
+    OtaConfirmResponse:
+      type: object
+      required: [status, confirmed, was_pending_verify]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        confirmed:
+          type: boolean
+        was_pending_verify:
+          type: boolean
+
+    GnssMonVer:
+      type: object
+      required: [available, sw_version, hw_version]
+      properties:
+        available:
+          type: boolean
+        sw_version:
+          type: string
+        hw_version:
+          type: string
+
+    GnssRxStats:
+      type: object
+      required:
+        - rx_bytes_total
+        - tx_bytes_total
+        - rx_frames_total
+        - tx_frames_total
+        - pvt_cnt
+        - dop_cnt
+        - ack_cnt
+        - nak_cnt
+        - mon_ver_cnt
+        - other_cnt
+        - err_cnt
+        - has_last_rx
+        - has_last_tx
+        - has_last_pvt
+        - last_rx_age_ms
+        - last_tx_age_ms
+        - last_pvt_age_ms
+      properties:
+        rx_bytes_total:
+          type: integer
+          format: int64
+        tx_bytes_total:
+          type: integer
+          format: int64
+        rx_frames_total:
+          type: integer
+        tx_frames_total:
+          type: integer
+        pvt_cnt:
+          type: integer
+        dop_cnt:
+          type: integer
+        ack_cnt:
+          type: integer
+        nak_cnt:
+          type: integer
+        mon_ver_cnt:
+          type: integer
+        other_cnt:
+          type: integer
+        err_cnt:
+          type: integer
+        has_last_rx:
+          type: boolean
+        has_last_tx:
+          type: boolean
+        has_last_pvt:
+          type: boolean
+        last_rx_age_ms:
+          type: integer
+          nullable: true
+        last_tx_age_ms:
+          type: integer
+          nullable: true
+        last_pvt_age_ms:
+          type: integer
+          nullable: true
+
+    GnssResponse:
+      type: object
+      required:
+        - has_pvt
+        - fix_valid
+        - fix_type
+        - num_sv
+        - lat
+        - lon
+        - alt_msl_m
+        - alt_ellipsoid_m
+        - h_acc_m
+        - v_acc_m
+        - speed_kmh
+        - heading_deg
+        - i_tow_ms
+        - last_pvt_age_ms
+        - utc_time
+        - dop
+        - uart
+        - mon_ver
+        - rx_stats
+      properties:
+        has_pvt:
+          type: boolean
+        fix_valid:
+          type: boolean
+        fix_type:
+          type: integer
+        num_sv:
+          type: integer
+        lat:
+          type: number
+          format: double
+        lon:
+          type: number
+          format: double
+        alt_msl_m:
+          type: number
+          format: double
+        alt_ellipsoid_m:
+          type: number
+          format: double
+        h_acc_m:
+          type: number
+          format: double
+        v_acc_m:
+          type: number
+          format: double
+        speed_kmh:
+          type: number
+          format: double
+        heading_deg:
+          type: number
+          format: double
+        i_tow_ms:
+          type: integer
+          format: int64
+        last_pvt_age_ms:
+          type: integer
+          nullable: true
+        utc_time:
+          type: string
+          format: date-time
+          nullable: true
+        dop:
+          type: object
+          nullable: true
+          required: [g, p, t, v, h, n, e]
+          properties:
+            g:
+              type: number
+              format: double
+            p:
+              type: number
+              format: double
+            t:
+              type: number
+              format: double
+            v:
+              type: number
+              format: double
+            h:
+              type: number
+              format: double
+            n:
+              type: number
+              format: double
+            e:
+              type: number
+              format: double
+        uart:
+          type: object
+          required: [baudrate, ubx_mode, initialized]
+          properties:
+            baudrate:
+              type: integer
+            ubx_mode:
+              type: boolean
+            initialized:
+              type: boolean
+        mon_ver:
+          $ref: '#/components/schemas/GnssMonVer'
+        rx_stats:
+          $ref: '#/components/schemas/GnssRxStats'
+
+    GnssMonitorFrame:
+      type: object
+      required: [seq, uptime_ms, dir, msg_class, msg_id, name, status, payload_len, preview_hex]
+      properties:
+        seq:
+          type: integer
+        uptime_ms:
+          type: integer
+        dir:
+          type: string
+          enum: [rx, tx]
+        msg_class:
+          type: integer
+        msg_id:
+          type: integer
+        name:
+          type: string
+          example: NAV-PVT
+        status:
+          type: string
+          enum: [ok, ack, nak, err]
+        payload_len:
+          type: integer
+        preview_hex:
+          type: string
+
+    GnssMonitorResponse:
+      type: object
+      required: [baudrate, ubx_mode, latest_seq, dropped_before_seq, mon_ver, stats, frames]
+      properties:
+        baudrate:
+          type: integer
+        ubx_mode:
+          type: boolean
+        latest_seq:
+          type: integer
+        dropped_before_seq:
+          type: integer
+        mon_ver:
+          $ref: '#/components/schemas/GnssMonVer'
+        stats:
+          $ref: '#/components/schemas/GnssRxStats'
+        frames:
+          type: array
+          items:
+            $ref: '#/components/schemas/GnssMonitorFrame'
+
+    GnssPollRequest:
+      type: object
+      required: [message]
+      additionalProperties: false
+      properties:
+        message:
+          type: string
+          enum: [mon-ver, nav-pvt, nav-dop]
+
+    GpxStatsResponse:
+      type: object
+      required:
+        - active_file_open
+        - active_file
+        - current_file_points
+        - current_file_size_bytes
+        - total_points
+        - skipped_no_fix
+        - skipped_dup_itow
+        - io_errors
+        - rotations
+        - has_logged_itow
+        - last_logged_itow
+      properties:
+        active_file_open:
+          type: boolean
+        active_file:
+          type: string
+        current_file_points:
+          type: integer
+        current_file_size_bytes:
+          type: integer
+          format: int64
+        total_points:
+          type: integer
+        skipped_no_fix:
+          type: integer
+        skipped_dup_itow:
+          type: integer
+        io_errors:
+          type: integer
+        rotations:
+          type: integer
+        has_logged_itow:
+          type: boolean
+        last_logged_itow:
+          type: integer
+          format: int64
+
+    WifiStatusResponse:
+      type: object
+      required:
+        - connected
+        - state
+        - target_ssid
+        - connected_ssid
+        - ip
+        - netmask
+        - gateway
+        - rssi_dbm
+        - channel
+        - bssid
+        - retry_count
+        - last_disconnect_reason
+        - event_bits
+      properties:
+        connected:
+          type: boolean
+        state:
+          type: string
+          enum: [idle, connecting, connected, locked]
+        target_ssid:
+          type: string
+        connected_ssid:
+          type: string
+        ip:
+          type: string
+        netmask:
+          type: string
+        gateway:
+          type: string
+        rssi_dbm:
+          type: integer
+        channel:
+          type: integer
+        bssid:
+          type: string
+        retry_count:
+          type: integer
+        last_disconnect_reason:
+          type: integer
+        event_bits:
+          type: integer
+          format: int64
+
+    WigleStatsResponse:
+      type: object
+      required:
+        - state
+        - active_file_open
+        - active_file
+        - current_file_lines
+        - current_file_size_bytes
+        - total_lines
+        - last_ap_count
+        - last_target_seen
+        - last_fix_ok
+        - no_fix_skips
+        - scan_cycles
+        - rotations
+      properties:
+        state:
+          type: string
+          enum: [active, paused, backoff]
+        active_file_open:
+          type: boolean
+        active_file:
+          type: string
+        current_file_lines:
+          type: integer
+        current_file_size_bytes:
+          type: integer
+          format: int64
+        total_lines:
+          type: integer
+        last_ap_count:
+          type: integer
+        last_target_seen:
+          type: boolean
+        last_fix_ok:
+          type: boolean
+        no_fix_skips:
+          type: integer
+        scan_cycles:
+          type: integer
+        rotations:
+          type: integer
+
+    FtpStatusResponse:
+      type: object
+      required:
+        - busy
+        - last_session_utc
+        - last_session_uptime_sec
+        - last_uploaded_count
+        - last_failed_count
+        - total_uploaded_count
+        - total_failed_count
+        - last_error
+        - config
+        - queue
+      properties:
+        busy:
+          type: boolean
+        last_session_utc:
+          type: string
+          format: date-time
+          nullable: true
+        last_session_uptime_sec:
+          type: integer
+          format: int64
+        last_uploaded_count:
+          type: integer
+        last_failed_count:
+          type: integer
+        total_uploaded_count:
+          type: integer
+        total_failed_count:
+          type: integer
+        last_error:
+          type: string
+        config:
+          type: object
+          required: [gps_send, wifi_send, server, port]
+          properties:
+            gps_send:
+              type: boolean
+            wifi_send:
+              type: boolean
+            server:
+              type: string
+            port:
+              type: integer
+        queue:
+          type: object
+          required: [gps_rd_count, wifi_rd_count]
+          properties:
+            gps_rd_count:
+              type: integer
+            wifi_rd_count:
+              type: integer
+
+    StorageDirAll:
+      type: string
+      enum: [gps.wk, gps.rd, gps.sd, wifi.wk, wifi.rd, wifi.sd]
+
+    StorageDirRw:
+      type: string
+      enum: [gps.rd, gps.sd, wifi.rd, wifi.sd]
+
+    StorageInfoResponse:
+      type: object
+      required: [mounted]
+      properties:
+        mounted:
+          type: boolean
+        total_bytes:
+          type: integer
+          format: int64
+        free_bytes:
+          type: integer
+          format: int64
+        card_name:
+          type: string
+        card_capacity_bytes:
+          type: integer
+          format: int64
+        sector_size_bytes:
+          type: integer
+        freq_khz:
+          type: integer
+        dirs:
+          type: object
+          required: [gps.wk, gps.rd, gps.sd, wifi.wk, wifi.rd, wifi.sd]
+          properties:
+            gps.wk:
+              type: integer
+            gps.rd:
+              type: integer
+            gps.sd:
+              type: integer
+            wifi.wk:
+              type: integer
+            wifi.rd:
+              type: integer
+            wifi.sd:
+              type: integer
+
+    FileItem:
+      type: object
+      required: [name, size_bytes, mtime_utc, active]
+      properties:
+        name:
+          type: string
+        size_bytes:
+          type: integer
+          format: int64
+        mtime_utc:
+          type: string
+          format: date-time
+          nullable: true
+        active:
+          type: boolean
+
+    FilesListResponse:
+      type: object
+      required: [dir, offset, limit, total, has_more, files]
+      properties:
+        dir:
+          $ref: '#/components/schemas/StorageDirAll'
+        offset:
+          type: integer
+          format: int64
+        limit:
+          type: integer
+        total:
+          type: integer
+          format: int64
+        has_more:
+          type: boolean
+        files:
+          type: array
+          items:
+            $ref: '#/components/schemas/FileItem'
+
+    ConfigMasked:
+      type: object
+      required:
+        - ssid
+        - wifipasswd_set
+        - ftpaddress
+        - ftpuser
+        - ftppassword_set
+        - ftpport
+        - filesize
+        - gpssend
+        - wifisend
+        - ftpbeep
+        - moduleid
+        - paccmask
+        - pdopmask
+        - timezone
+        - min_track_size
+        - webserverenable
+        - webuser
+        - webpassword_set
+        - api_token_set
+        - cors_origin
+      properties:
+        ssid:
+          type: string
+        wifipasswd_set:
+          type: boolean
+        ftpaddress:
+          type: string
+        ftpuser:
+          type: string
+        ftppassword_set:
+          type: boolean
+        ftpport:
+          type: integer
+        filesize:
+          type: integer
+          format: int64
+        gpssend:
+          type: boolean
+        wifisend:
+          type: boolean
+        ftpbeep:
+          type: boolean
+        moduleid:
+          type: string
+        paccmask:
+          type: integer
+        pdopmask:
+          type: integer
+        timezone:
+          type: integer
+        min_track_size:
+          type: integer
+          format: int64
+        webserverenable:
+          type: boolean
+        webuser:
+          type: string
+        webpassword_set:
+          type: boolean
+        api_token_set:
+          type: boolean
+        cors_origin:
+          type: string
+
+    ConfigGetResponse:
+      type: object
+      required: [active, saved, defaults, reboot_required, readonly_fields]
+      properties:
+        active:
+          $ref: '#/components/schemas/ConfigMasked'
+        saved:
+          allOf:
+            - $ref: '#/components/schemas/ConfigMasked'
+          nullable: true
+        defaults:
+          $ref: '#/components/schemas/ConfigMasked'
+        reboot_required:
+          type: boolean
+        readonly_fields:
+          type: array
+          items:
+            type: string
+            enum: [ssid, ftpaddress, ftpuser, webuser]
+
+    ConfigPatchRequest:
+      type: object
+      properties:
+        ssid:
+          type: string
+          description: Read-only; если передано и отличается от текущего значения, возвращается 403 `READONLY_FIELD`.
+        ftpaddress:
+          type: string
+          description: Read-only; если передано и отличается от текущего значения, возвращается 403 `READONLY_FIELD`.
+        ftpuser:
+          type: string
+          description: Read-only; если передано и отличается от текущего значения, возвращается 403 `READONLY_FIELD`.
+        webuser:
+          type: string
+          description: Read-only; если передано и отличается от текущего значения, возвращается 403 `READONLY_FIELD`.
+        wifipasswd:
+          type: string
+          minLength: 0
+          maxLength: 63
+          description: Обновляется только при передаче непустой строки.
+        ftppassword:
+          type: string
+          minLength: 0
+          maxLength: 31
+          description: Обновляется только при передаче непустой строки.
+        webpassword:
+          type: string
+          minLength: 0
+          maxLength: 63
+          description: Обновляется только при передаче непустой строки.
+        api_token:
+          type: string
+          minLength: 0
+          maxLength: 63
+          description: Токен Bearer / X-API-Key; передача `""` отключает токенную авторизацию.
+        cors_origin:
+          type: string
+          minLength: 0
+          maxLength: 63
+        ftpport:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        filesize:
+          type: integer
+          format: int64
+          minimum: 1024
+          maximum: 104857600
+        min_track_size:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 10485760
+        timezone:
+          type: integer
+          minimum: -12
+          maximum: 14
+        paccmask:
+          type: integer
+          minimum: 0
+          maximum: 65535
+        pdopmask:
+          type: integer
+          minimum: 0
+          maximum: 65535
+        gpssend:
+          type: boolean
+        wifisend:
+          type: boolean
+        ftpbeep:
+          type: boolean
+        webserverenable:
+          type: boolean
+        moduleid:
+          type: string
+          minLength: 1
+          maxLength: 7
+
+    ConfigMutationResponse:
+      type: object
+      required: [status, reboot_required, saved, message]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        reboot_required:
+          type: boolean
+        saved:
+          $ref: '#/components/schemas/ConfigMasked'
+        message:
+          type: string

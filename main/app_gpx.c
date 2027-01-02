@@ -25,6 +25,12 @@ static const char *TAG = "GPX";
 static FILE *s_current_gpx_file = NULL;
 static char s_current_gpx_path[256] = {0};
 static volatile bool s_gpx_shutdown = false;
+static volatile bool s_gpx_rotate_requested = false;
+
+static SemaphoreHandle_t s_gpx_stats_mutex = NULL;
+static app_gpx_stats_t s_gpx_stats = {
+    .current_file_size_bytes = -1
+};
 
 /* Счётчик точек с последнего физического fsync (раз в 30 точек/секунд) */
 #define GPX_FSYNC_INTERVAL 30
@@ -39,6 +45,37 @@ static uint32_t s_last_logged_itow = 0;
 #define GPX_MAX_FILE_SIZE     52428800L
 #define GPX_EPILOGUE          "\n</trkseg>\n</trk>\n</gpx>\n"
 #define GPX_EPILOGUE_COMPACT  "</trkseg>\n</trk>\n</gpx>\n"
+
+/**
+ * @brief Возвращает базовое имя файла из пути (часть после последнего '/').
+ */
+static const char *gpx_basename(const char *path)
+{
+    if (path == NULL) {
+        return "";
+    }
+    const char *base = strrchr(path, '/');
+    return (base != NULL) ? (base + 1) : path;
+}
+
+/**
+ * @brief Сбрасывает поля активного файла в статистике (не захватывая g_sd_mutex).
+ */
+static void gpx_stats_set_closed(bool inc_rotation)
+{
+    if (s_gpx_stats_mutex == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_gpx_stats_mutex, portMAX_DELAY);
+    s_gpx_stats.active_file_open = false;
+    s_gpx_stats.active_file[0] = '\0';
+    s_gpx_stats.current_file_points = 0;
+    s_gpx_stats.current_file_size_bytes = -1;
+    if (inc_rotation) {
+        s_gpx_stats.rotations++;
+    }
+    xSemaphoreGive(s_gpx_stats_mutex);
+}
 
 /**
  * @brief Закрывает текущий открытый GPX-файл с записью эпилога, fsync и обнулением дескриптора.
@@ -71,6 +108,57 @@ static void close_active_gpx_locked(bool write_epilogue)
 
     s_current_gpx_file = NULL;
     s_gpx_points_since_sync = 0;
+    gpx_stats_set_closed(false);
+}
+
+/**
+ * @brief Выполняет ротацию активного GPX-файла: эпилог, закрытие и перенос в gps.rd.
+ *        Должна вызываться под мьютексом g_sd_mutex.
+ */
+static bool rotate_active_gpx_locked(bool *out_play_rotate)
+{
+    if (out_play_rotate != NULL) {
+        *out_play_rotate = false;
+    }
+    if (s_current_gpx_file == NULL) {
+        return false;
+    }
+
+    char src_path[sizeof(s_current_gpx_path)];
+    memcpy(src_path, s_current_gpx_path, sizeof(src_path));
+    src_path[sizeof(src_path) - 1] = '\0';
+
+    close_active_gpx_locked(true);
+    s_current_gpx_path[0] = '\0';
+
+    if (src_path[0] == '\0') {
+        return false;
+    }
+
+    const char *base = gpx_basename(src_path);
+    char ready_path[300];
+    snprintf(ready_path, sizeof(ready_path), "%s/%s", DIR_GPS_RD, base);
+
+    if (app_sdcard_safe_rename(src_path, ready_path) == ESP_OK) {
+        ESP_LOGI(TAG, "GPX file rotated to ready: %s", ready_path);
+        if (s_gpx_stats_mutex != NULL) {
+            xSemaphoreTake(s_gpx_stats_mutex, portMAX_DELAY);
+            s_gpx_stats.rotations++;
+            xSemaphoreGive(s_gpx_stats_mutex);
+        }
+        if (out_play_rotate != NULL) {
+            *out_play_rotate = true;
+        }
+        return true;
+    }
+
+    ESP_LOGE(TAG, "Failed to rotate GPX file '%s' -> '%s'", src_path, ready_path);
+    if (s_gpx_stats_mutex != NULL) {
+        xSemaphoreTake(s_gpx_stats_mutex, portMAX_DELAY);
+        s_gpx_stats.io_errors++;
+        xSemaphoreGive(s_gpx_stats_mutex);
+    }
+    return false;
 }
 
 void app_gpx_shutdown(void)
@@ -80,6 +168,7 @@ void app_gpx_shutdown(void)
     if (g_sd_mutex != NULL) {
         xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
         close_active_gpx_locked(true);
+        s_current_gpx_path[0] = '\0';
         xSemaphoreGive(g_sd_mutex);
     }
 }
@@ -284,14 +373,48 @@ static void app_gpx_task(void *pvParameters)
             continue;
         }
 
+        /* Обрабатываем запрос ручной ротации в самом начале итерации, даже без 3D-фикса */
+        if (s_gpx_rotate_requested) {
+            s_gpx_rotate_requested = false;
+            if (g_sd_mutex != NULL && app_sdcard_is_mounted()) {
+                bool play_rotate = false;
+                xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+                if (!s_gpx_shutdown && app_sdcard_is_mounted() && s_current_gpx_file != NULL) {
+                    ESP_LOGI(TAG, "Manual GPX rotation requested for '%s'", s_current_gpx_path);
+                    if (rotate_active_gpx_locked(&play_rotate)) {
+                        total_points_in_file = 0;
+                        last_file_size = -1;
+                    } else {
+                        io_errors++;
+                        total_points_in_file = 0;
+                        last_file_size = -1;
+                    }
+                }
+                xSemaphoreGive(g_sd_mutex);
+                if (play_rotate) {
+                    app_buzzer_play(APP_BUZZER_FILE_ROTATE);
+                }
+            }
+        }
+
         if (!app_gnss_get_valid_pvt(&pvt, 5000)) {
             skipped_no_fix++;
+            if (s_gpx_stats_mutex != NULL) {
+                xSemaphoreTake(s_gpx_stats_mutex, portMAX_DELAY);
+                s_gpx_stats.skipped_no_fix++;
+                xSemaphoreGive(s_gpx_stats_mutex);
+            }
             continue;
         }
 
         /* Дедупликация по iTOW: не пишем одну и ту же эпоху дважды */
         if (s_has_logged_itow && pvt.iTOW == s_last_logged_itow) {
             skipped_dup_itow++;
+            if (s_gpx_stats_mutex != NULL) {
+                xSemaphoreTake(s_gpx_stats_mutex, portMAX_DELAY);
+                s_gpx_stats.skipped_dup_itow++;
+                xSemaphoreGive(s_gpx_stats_mutex);
+            }
             continue;
         }
 
@@ -344,18 +467,44 @@ static void app_gpx_task(void *pvParameters)
                     fclose(s_current_gpx_file);
                     unlink(s_current_gpx_path);
                     s_current_gpx_file = NULL;
+                    s_current_gpx_path[0] = '\0';
+                    total_points_in_file = 0;
                     last_file_size = -1;
+                    if (s_gpx_stats_mutex != NULL) {
+                        xSemaphoreTake(s_gpx_stats_mutex, portMAX_DELAY);
+                        s_gpx_stats.io_errors++;
+                        s_gpx_stats.active_file_open = false;
+                        s_gpx_stats.active_file[0] = '\0';
+                        s_gpx_stats.current_file_points = 0;
+                        s_gpx_stats.current_file_size_bytes = -1;
+                        xSemaphoreGive(s_gpx_stats_mutex);
+                    }
                 } else {
                     s_gpx_points_since_sync = 0;
                     total_points_in_file = 0;
                     last_file_size = ftell(s_current_gpx_file);
+                    if (s_gpx_stats_mutex != NULL) {
+                        xSemaphoreTake(s_gpx_stats_mutex, portMAX_DELAY);
+                        s_gpx_stats.active_file_open = true;
+                        snprintf(s_gpx_stats.active_file, sizeof(s_gpx_stats.active_file),
+                                 "%s", gpx_basename(s_current_gpx_path));
+                        s_gpx_stats.current_file_points = 0;
+                        s_gpx_stats.current_file_size_bytes = (int64_t)last_file_size;
+                        xSemaphoreGive(s_gpx_stats_mutex);
+                    }
                     ESP_LOGI(TAG, "Created new GPX file: %s", s_current_gpx_path);
                     play_rotate = true;
                 }
             } else {
                 io_errors++;
+                if (s_gpx_stats_mutex != NULL) {
+                    xSemaphoreTake(s_gpx_stats_mutex, portMAX_DELAY);
+                    s_gpx_stats.io_errors++;
+                    xSemaphoreGive(s_gpx_stats_mutex);
+                }
                 ESP_LOGE(TAG, "Failed to open new GPX file '%s': errno=%d",
                          s_current_gpx_path, errno);
+                s_current_gpx_path[0] = '\0';
             }
         }
 
@@ -409,34 +558,44 @@ static void app_gpx_task(void *pvParameters)
                          s_current_gpx_path, errno);
                 fclose(s_current_gpx_file);
                 s_current_gpx_file = NULL;
+                s_current_gpx_path[0] = '\0';
                 s_gpx_points_since_sync = 0;
                 total_points_in_file = 0;
                 last_file_size = -1;
+                if (s_gpx_stats_mutex != NULL) {
+                    xSemaphoreTake(s_gpx_stats_mutex, portMAX_DELAY);
+                    s_gpx_stats.io_errors++;
+                    s_gpx_stats.active_file_open = false;
+                    s_gpx_stats.active_file[0] = '\0';
+                    s_gpx_stats.current_file_points = 0;
+                    s_gpx_stats.current_file_size_bytes = -1;
+                    xSemaphoreGive(s_gpx_stats_mutex);
+                }
             } else {
                 s_has_logged_itow = true;
                 s_last_logged_itow = pvt.iTOW;
                 total_points_in_file++;
                 ESP_LOGD(TAG, "Written GPX point at lat=%.7f, lon=%.7f", lat, lon);
 
-                /* Ротация при превышении 50 МБ без повторного открытия файла */
                 long current_size = ftell(s_current_gpx_file);
                 last_file_size = current_size;
+                if (s_gpx_stats_mutex != NULL) {
+                    xSemaphoreTake(s_gpx_stats_mutex, portMAX_DELAY);
+                    s_gpx_stats.current_file_points = total_points_in_file;
+                    s_gpx_stats.current_file_size_bytes = (int64_t)current_size;
+                    s_gpx_stats.total_points++;
+                    s_gpx_stats.has_logged_itow = true;
+                    s_gpx_stats.last_logged_itow = pvt.iTOW;
+                    xSemaphoreGive(s_gpx_stats_mutex);
+                }
+
+                /* Ротация при превышении 50 МБ без повторного открытия файла */
                 if (current_size >= GPX_MAX_FILE_SIZE) {
-                    close_active_gpx_locked(true);
+                    bool rotated = rotate_active_gpx_locked(&play_rotate);
                     total_points_in_file = 0;
                     last_file_size = -1;
-
-                    const char *base = strrchr(s_current_gpx_path, '/');
-                    base = (base != NULL) ? (base + 1) : s_current_gpx_path;
-
-                    char ready_path[300];
-                    snprintf(ready_path, sizeof(ready_path), "%s/%s", DIR_GPS_RD, base);
-                    if (app_sdcard_safe_rename(s_current_gpx_path, ready_path) == ESP_OK) {
-                        ESP_LOGI(TAG, "GPX file reached 50MB. Rotated to ready: %s", ready_path);
-                        play_rotate = true;
-                    } else {
-                        ESP_LOGE(TAG, "Failed to rotate GPX file '%s' -> '%s'",
-                                 s_current_gpx_path, ready_path);
+                    if (!rotated) {
+                        io_errors++;
                     }
                 }
             }
@@ -458,9 +617,71 @@ esp_err_t app_gpx_init(void)
         ESP_LOGW(TAG, "app_gpx_init() called more than once — ignored");
         return ESP_OK;
     }
-    s_initialized = true;
+
+    s_gpx_stats_mutex = xSemaphoreCreateMutex();
+    if (s_gpx_stats_mutex == NULL) {
+        ESP_LOGE(TAG, "Failed to create GPX stats mutex!");
+        return ESP_ERR_NO_MEM;
+    }
+
+    memset(&s_gpx_stats, 0, sizeof(s_gpx_stats));
+    s_gpx_stats.current_file_size_bytes = -1;
+    s_gpx_rotate_requested = false;
     s_gpx_shutdown = false;
+    s_initialized = true;
 
     xTaskCreatePinnedToCore(app_gpx_task, "gpx_task", 4096, NULL, 4, NULL, 1);
+    return ESP_OK;
+}
+
+void app_gpx_get_stats(app_gpx_stats_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+
+    memset(out, 0, sizeof(*out));
+    out->current_file_size_bytes = -1;
+    if (s_gpx_stats_mutex == NULL) {
+        return;
+    }
+
+    xSemaphoreTake(s_gpx_stats_mutex, portMAX_DELAY);
+    *out = s_gpx_stats;
+    xSemaphoreGive(s_gpx_stats_mutex);
+}
+
+bool app_gpx_is_active_file(const char *filename)
+{
+    if (filename == NULL || filename[0] == '\0' || s_gpx_stats_mutex == NULL) {
+        return false;
+    }
+
+    const char *base = gpx_basename(filename);
+    bool match = false;
+
+    xSemaphoreTake(s_gpx_stats_mutex, portMAX_DELAY);
+    if (s_gpx_stats.active_file_open && s_gpx_stats.active_file[0] != '\0') {
+        match = (strcmp(s_gpx_stats.active_file, base) == 0);
+    }
+    xSemaphoreGive(s_gpx_stats_mutex);
+    return match;
+}
+
+esp_err_t app_gpx_request_rotate(void)
+{
+    if (s_gpx_shutdown || s_gpx_stats_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(s_gpx_stats_mutex, portMAX_DELAY);
+    bool is_open = s_gpx_stats.active_file_open;
+    xSemaphoreGive(s_gpx_stats_mutex);
+
+    if (!is_open) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    s_gpx_rotate_requested = true;
     return ESP_OK;
 }

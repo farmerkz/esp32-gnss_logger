@@ -7,6 +7,7 @@
 #define APP_SDCARD_H
 
 #include <stdbool.h>
+#include <stdint.h>
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -70,9 +71,35 @@ esp_err_t app_sdcard_safe_rename(const char *src, const char *dst);
 void app_sdcard_cleanup_work_dirs(void);
 
 /**
+ * @brief Сводная информация о состоянии SD-карты и файловых каталогов.
+ */
+typedef struct {
+    bool mounted;
+    uint64_t total_bytes;
+    uint64_t free_bytes;
+    char card_name[8];
+    uint64_t card_capacity_bytes;
+    uint32_t sector_size_bytes;
+    uint32_t freq_khz;
+    int gps_wk_count;
+    int gps_rd_count;
+    int gps_sd_count;
+    int wifi_wk_count;
+    int wifi_rd_count;
+    int wifi_sd_count;
+} app_sdcard_info_t;
+
+/**
  * @brief Вывод в лог сводного количества файлов в каталогах gps/wifi (.wk/.rd/.sd).
  */
 void app_sdcard_log_dir_summary(void);
+
+/**
+ * @brief Получение информации о смонтированной SD-карте, свободном месте и числе файлов.
+ * @param out Указатель на выходную структуру.
+ * @return esp_err_t ESP_OK при успехе, ESP_ERR_INVALID_ARG если out == NULL.
+ */
+esp_err_t app_sdcard_get_info(app_sdcard_info_t *out);
 
 /**
  * @brief Подготовка системы к безопасной перезагрузке (остановка записи, сброс буферов, размонтирование SD).

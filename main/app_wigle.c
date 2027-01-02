@@ -26,8 +26,45 @@ static FILE *s_current_wifi_file = NULL;
 static char s_current_wifi_path[256] = {0};
 static volatile bool s_wigle_shutdown = false;
 
+static SemaphoreHandle_t s_wigle_stats_mutex = NULL;
+static app_wigle_stats_t s_wigle_stats = {
+    .state = WIGLE_SCAN_ACTIVE,
+    .current_file_size_bytes = -1
+};
+
 /** Счётчик записанных строк данных CSV для периодического fsync */
 static uint32_t s_csv_lines_written = 0;
+
+/**
+ * @brief Возвращает базовое имя файла из пути (часть после последнего '/').
+ */
+static const char *wigle_basename(const char *path)
+{
+    if (path == NULL) {
+        return "";
+    }
+    const char *base = strrchr(path, '/');
+    return (base != NULL) ? (base + 1) : path;
+}
+
+/**
+ * @brief Сбрасывает поля активного CSV-файла в статистике (не захватывая g_sd_mutex).
+ */
+static void wigle_stats_set_closed(bool inc_rotation)
+{
+    if (s_wigle_stats_mutex == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_wigle_stats_mutex, portMAX_DELAY);
+    s_wigle_stats.active_file_open = false;
+    s_wigle_stats.active_file[0] = '\0';
+    s_wigle_stats.current_file_lines = 0;
+    s_wigle_stats.current_file_size_bytes = -1;
+    if (inc_rotation) {
+        s_wigle_stats.rotations++;
+    }
+    xSemaphoreGive(s_wigle_stats_mutex);
+}
 
 /** Интервал вызова fsync (каждые N строк данных) */
 #define CSV_FSYNC_INTERVAL    64
@@ -98,6 +135,7 @@ static void close_active_wifi_locked(void)
 
     s_current_wifi_file = NULL;
     s_csv_lines_written = 0;
+    wigle_stats_set_closed(false);
 }
 
 void app_wigle_shutdown(void)
@@ -107,6 +145,7 @@ void app_wigle_shutdown(void)
     if (g_sd_mutex != NULL) {
         xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
         close_active_wifi_locked();
+        s_current_wifi_path[0] = '\0';
         xSemaphoreGive(g_sd_mutex);
     }
 }
@@ -260,26 +299,20 @@ esp_err_t app_wigle_repair_csv(const char *filepath)
     return ESP_OK;
 }
 
-typedef enum {
-    SCAN_ACTIVE,
-    SCAN_PAUSED,
-    SCAN_BACKOFF
-} scan_state_t;
-
-static const char *scan_state_to_str(scan_state_t st)
+static const char *scan_state_to_str(wigle_scan_state_t st)
 {
     switch (st) {
-    case SCAN_ACTIVE:  return "ACTIVE";
-    case SCAN_PAUSED:  return "PAUSED";
-    case SCAN_BACKOFF: return "BACKOFF";
-    default:           return "UNKNOWN";
+    case WIGLE_SCAN_ACTIVE:  return "ACTIVE";
+    case WIGLE_SCAN_PAUSED:  return "PAUSED";
+    case WIGLE_SCAN_BACKOFF: return "BACKOFF";
+    default:                 return "UNKNOWN";
     }
 }
 
 static void app_wigle_task(void *pvParameters)
 {
     ubx_nav_pvt_t pvt;
-    scan_state_t state = SCAN_ACTIVE;
+    wigle_scan_state_t state = WIGLE_SCAN_ACTIVE;
     int ap_found_count = 0;
     int ap_lost_count = 0;
     const int THRESHOLD = 3;
@@ -299,6 +332,11 @@ static void app_wigle_task(void *pvParameters)
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(5000)); /* Сканирование раз в 5 секунд */
         cycle_count++;
+        if (s_wigle_stats_mutex != NULL) {
+            xSemaphoreTake(s_wigle_stats_mutex, portMAX_DELAY);
+            s_wigle_stats.scan_cycles = cycle_count;
+            xSemaphoreGive(s_wigle_stats_mutex);
+        }
 
         if ((cycle_count % 12) == 0) {
             const char *active_name = (s_current_wifi_file != NULL) ? s_current_wifi_path : "none";
@@ -317,13 +355,18 @@ static void app_wigle_task(void *pvParameters)
         EventBits_t bits = xEventGroupGetBits(g_network_event_group);
         bool wifi_locked = (bits & BIT_WIFI_FAILED) != 0;
 
-        if (state == SCAN_PAUSED) {
+        if (state == WIGLE_SCAN_PAUSED) {
             if (wifi_locked) {
                 ESP_LOGW(TAG, "FSM: PAUSED -> BACKOFF (BIT_WIFI_FAILED set)");
-                state = SCAN_BACKOFF;
+                state = WIGLE_SCAN_BACKOFF;
                 ap_lost_count = 0;
+                if (s_wigle_stats_mutex != NULL) {
+                    xSemaphoreTake(s_wigle_stats_mutex, portMAX_DELAY);
+                    s_wigle_stats.state = state;
+                    xSemaphoreGive(s_wigle_stats_mutex);
+                }
             }
-            if (state == SCAN_PAUSED) {
+            if (state == WIGLE_SCAN_PAUSED) {
                 continue; // Полная пауза сканирования
             }
         }
@@ -358,6 +401,11 @@ static void app_wigle_task(void *pvParameters)
             ap_count = CSV_MAX_AP_RECORDS;
         }
         last_ap_count = ap_count;
+        if (s_wigle_stats_mutex != NULL) {
+            xSemaphoreTake(s_wigle_stats_mutex, portMAX_DELAY);
+            s_wigle_stats.last_ap_count = ap_count;
+            xSemaphoreGive(s_wigle_stats_mutex);
+        }
         bool target_ap_found = false;
 
         wifi_ap_record_t *ap_records = NULL;
@@ -380,12 +428,22 @@ static void app_wigle_task(void *pvParameters)
                 }
             }
             last_target_seen = target_ap_found;
+            if (s_wigle_stats_mutex != NULL) {
+                xSemaphoreTake(s_wigle_stats_mutex, portMAX_DELAY);
+                s_wigle_stats.last_target_seen = target_ap_found;
+                xSemaphoreGive(s_wigle_stats_mutex);
+            }
 
-            /* Запись на SD только в состоянии SCAN_ACTIVE и при смонтированной карте */
-            if (state == SCAN_ACTIVE && !s_wigle_shutdown &&
+            /* Запись на SD только в состоянии WIGLE_SCAN_ACTIVE и при смонтированной карте */
+            if (state == WIGLE_SCAN_ACTIVE && !s_wigle_shutdown &&
                 g_sd_mutex != NULL && app_sdcard_is_mounted()) {
                 if (app_gnss_get_valid_pvt(&pvt, 5000)) {
                     last_fix_ok = true;
+                    if (s_wigle_stats_mutex != NULL) {
+                        xSemaphoreTake(s_wigle_stats_mutex, portMAX_DELAY);
+                        s_wigle_stats.last_fix_ok = true;
+                        xSemaphoreGive(s_wigle_stats_mutex);
+                    }
                     char date_str[32];
                     char time_str[32];
                     snprintf(date_str, sizeof(date_str), "%04d-%02d-%02d", pvt.year, pvt.month, pvt.day);
@@ -425,16 +483,29 @@ static void app_wigle_task(void *pvParameters)
                                     fclose(s_current_wifi_file);
                                     unlink(s_current_wifi_path);
                                     s_current_wifi_file = NULL;
+                                    s_current_wifi_path[0] = '\0';
+                                    total_lines_in_file = 0;
                                     last_file_size = -1;
+                                    wigle_stats_set_closed(false);
                                 } else {
                                     s_csv_lines_written = 0;
                                     total_lines_in_file = 0;
                                     last_file_size = ftell(s_current_wifi_file);
+                                    if (s_wigle_stats_mutex != NULL) {
+                                        xSemaphoreTake(s_wigle_stats_mutex, portMAX_DELAY);
+                                        s_wigle_stats.active_file_open = true;
+                                        snprintf(s_wigle_stats.active_file, sizeof(s_wigle_stats.active_file),
+                                                 "%s", wigle_basename(s_current_wifi_path));
+                                        s_wigle_stats.current_file_lines = 0;
+                                        s_wigle_stats.current_file_size_bytes = (int64_t)last_file_size;
+                                        xSemaphoreGive(s_wigle_stats_mutex);
+                                    }
                                     ESP_LOGI(TAG, "Created new Wigle CSV file: %s", s_current_wifi_path);
                                 }
                             } else {
                                 ESP_LOGE(TAG, "Failed to open new CSV file '%s': errno=%d",
                                          s_current_wifi_path, errno);
+                                s_current_wifi_path[0] = '\0';
                             }
                         }
 
@@ -444,6 +515,7 @@ static void app_wigle_task(void *pvParameters)
                             double alt = pvt.height * 1e-3;
                             double acc = pvt.hAcc   * 1e-3;
                             bool io_ok = true;
+                            uint32_t batch_lines = 0;
 
                             for (uint16_t i = 0; i < ap_count; i++) {
                                 char bssid_str[20];
@@ -468,6 +540,7 @@ static void app_wigle_task(void *pvParameters)
                                 }
                                 s_csv_lines_written++;
                                 total_lines_in_file++;
+                                batch_lines++;
                             }
 
                             if (io_ok && fflush(s_current_wifi_file) != 0) {
@@ -489,29 +562,46 @@ static void app_wigle_task(void *pvParameters)
                                          s_current_wifi_path, errno);
                                 fclose(s_current_wifi_file);
                                 s_current_wifi_file = NULL;
+                                s_current_wifi_path[0] = '\0';
                                 s_csv_lines_written = 0;
                                 total_lines_in_file = 0;
                                 last_file_size = -1;
+                                wigle_stats_set_closed(false);
                             } else {
                                 long current_size = ftell(s_current_wifi_file);
                                 last_file_size = current_size;
+                                if (s_wigle_stats_mutex != NULL) {
+                                    xSemaphoreTake(s_wigle_stats_mutex, portMAX_DELAY);
+                                    s_wigle_stats.current_file_lines = total_lines_in_file;
+                                    s_wigle_stats.current_file_size_bytes = (int64_t)current_size;
+                                    s_wigle_stats.total_lines += batch_lines;
+                                    xSemaphoreGive(s_wigle_stats_mutex);
+                                }
                                 if (current_size >= 0 &&
                                     (uint64_t)current_size >= (uint64_t)g_app_config.filesize_limit) {
+                                    char src_path[sizeof(s_current_wifi_path)];
+                                    memcpy(src_path, s_current_wifi_path, sizeof(src_path));
+                                    src_path[sizeof(src_path) - 1] = '\0';
+
                                     close_active_wifi_locked();
+                                    s_current_wifi_path[0] = '\0';
                                     total_lines_in_file = 0;
                                     last_file_size = -1;
 
-                                    const char *base = strrchr(s_current_wifi_path, '/');
-                                    base = (base != NULL) ? (base + 1) : s_current_wifi_path;
-
+                                    const char *base = wigle_basename(src_path);
                                     char ready_path[300];
                                     snprintf(ready_path, sizeof(ready_path), "%s/%s", DIR_WIFI_RD, base);
-                                    if (app_sdcard_safe_rename(s_current_wifi_path, ready_path) == ESP_OK) {
+                                    if (app_sdcard_safe_rename(src_path, ready_path) == ESP_OK) {
                                         ESP_LOGI(TAG, "Wigle CSV reached size limit. Rotated to %s.", ready_path);
+                                        if (s_wigle_stats_mutex != NULL) {
+                                            xSemaphoreTake(s_wigle_stats_mutex, portMAX_DELAY);
+                                            s_wigle_stats.rotations++;
+                                            xSemaphoreGive(s_wigle_stats_mutex);
+                                        }
                                         play_rotate = true;
                                     } else {
                                         ESP_LOGE(TAG, "Failed to rotate CSV '%s' -> '%s'",
-                                                 s_current_wifi_path, ready_path);
+                                                 src_path, ready_path);
                                     }
                                 }
                             }
@@ -525,33 +615,54 @@ static void app_wigle_task(void *pvParameters)
                 } else {
                     last_fix_ok = false;
                     no_fix_skips++;
+                    if (s_wigle_stats_mutex != NULL) {
+                        xSemaphoreTake(s_wigle_stats_mutex, portMAX_DELAY);
+                        s_wigle_stats.last_fix_ok = false;
+                        s_wigle_stats.no_fix_skips++;
+                        xSemaphoreGive(s_wigle_stats_mutex);
+                    }
                 }
             }
             free(ap_records);
         } else {
             last_target_seen = false;
+            if (s_wigle_stats_mutex != NULL) {
+                xSemaphoreTake(s_wigle_stats_mutex, portMAX_DELAY);
+                s_wigle_stats.last_target_seen = false;
+                xSemaphoreGive(s_wigle_stats_mutex);
+            }
         }
 
         /* Обработка переходов конечного автомата (FSM) */
-        if (state == SCAN_ACTIVE) {
+        if (state == WIGLE_SCAN_ACTIVE) {
             if (target_ap_found) {
                 ap_found_count++;
                 if (ap_found_count >= THRESHOLD) {
                     ESP_LOGI(TAG, "FSM: ACTIVE -> PAUSED (Target AP stable, triggering WiFi)");
                     xEventGroupSetBits(g_network_event_group, BIT_AP_AVAILABLE);
-                    state = SCAN_PAUSED;
+                    state = WIGLE_SCAN_PAUSED;
+                    if (s_wigle_stats_mutex != NULL) {
+                        xSemaphoreTake(s_wigle_stats_mutex, portMAX_DELAY);
+                        s_wigle_stats.state = state;
+                        xSemaphoreGive(s_wigle_stats_mutex);
+                    }
                 }
             } else {
                 ap_found_count = 0;
             }
-        } else if (state == SCAN_BACKOFF) {
+        } else if (state == WIGLE_SCAN_BACKOFF) {
             if (!target_ap_found) {
                 ap_lost_count++;
                 if (ap_lost_count >= THRESHOLD) {
                     ESP_LOGI(TAG, "FSM: BACKOFF -> ACTIVE (Target AP cleared, resuming Wardriving)");
                     xEventGroupClearBits(g_network_event_group, BIT_AP_AVAILABLE);
-                    state = SCAN_ACTIVE;
+                    state = WIGLE_SCAN_ACTIVE;
                     ap_found_count = 0;
+                    if (s_wigle_stats_mutex != NULL) {
+                        xSemaphoreTake(s_wigle_stats_mutex, portMAX_DELAY);
+                        s_wigle_stats.state = state;
+                        xSemaphoreGive(s_wigle_stats_mutex);
+                    }
                 }
             } else {
                 ap_lost_count = 0;
@@ -567,9 +678,54 @@ esp_err_t app_wigle_init(void)
         ESP_LOGW(TAG, "app_wigle_init() called more than once — ignored");
         return ESP_OK;
     }
+
+    s_wigle_stats_mutex = xSemaphoreCreateMutex();
+    if (s_wigle_stats_mutex == NULL) {
+        ESP_LOGE(TAG, "Failed to create Wigle stats mutex!");
+        return ESP_ERR_NO_MEM;
+    }
+
+    memset(&s_wigle_stats, 0, sizeof(s_wigle_stats));
+    s_wigle_stats.state = WIGLE_SCAN_ACTIVE;
+    s_wigle_stats.current_file_size_bytes = -1;
     s_initialized = true;
     s_wigle_shutdown = false;
 
     xTaskCreatePinnedToCore(app_wigle_task, "wigle_task", 4096, NULL, 3, NULL, 1);
     return ESP_OK;
+}
+
+void app_wigle_get_stats(app_wigle_stats_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+
+    memset(out, 0, sizeof(*out));
+    out->state = WIGLE_SCAN_ACTIVE;
+    out->current_file_size_bytes = -1;
+    if (s_wigle_stats_mutex == NULL) {
+        return;
+    }
+
+    xSemaphoreTake(s_wigle_stats_mutex, portMAX_DELAY);
+    *out = s_wigle_stats;
+    xSemaphoreGive(s_wigle_stats_mutex);
+}
+
+bool app_wigle_is_active_file(const char *filename)
+{
+    if (filename == NULL || filename[0] == '\0' || s_wigle_stats_mutex == NULL) {
+        return false;
+    }
+
+    const char *base = wigle_basename(filename);
+    bool match = false;
+
+    xSemaphoreTake(s_wigle_stats_mutex, portMAX_DELAY);
+    if (s_wigle_stats.active_file_open && s_wigle_stats.active_file[0] != '\0') {
+        match = (strcmp(s_wigle_stats.active_file, base) == 0);
+    }
+    xSemaphoreGive(s_wigle_stats_mutex);
+    return match;
 }

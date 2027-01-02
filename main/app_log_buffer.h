@@ -8,6 +8,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -48,6 +49,20 @@ void app_log_buffer_append_web_only(const char *data, size_t len);
  * @return Фактическое количество скопированных байт лога.
  */
 size_t app_log_buffer_get(char *buffer, size_t max_len);
+
+/**
+ * @brief Потоковое чтение части системного лога по монотонным курсорам.
+ *        При *cursor == 0 && *end_pos == 0 курсор инициализируется старейшей
+ *        доступной записью, а end_pos фиксируется текущим концом буфера.
+ *        При отставании курсора из-за переполнения он автоматически смещается
+ *        к самой старой доступной позиции.
+ * @param cursor Вход/выход: текущий курсор чтения.
+ * @param end_pos Вход/выход: верхняя граница чтения (снимок).
+ * @param out_buf Выходной буфер.
+ * @param max_len Максимальное количество байт для копирования за один вызов.
+ * @return Количество фактически скопированных байт (0 при окончании или ошибке).
+ */
+size_t app_log_buffer_read_chunk(uint64_t *cursor, uint64_t *end_pos, char *out_buf, size_t max_len);
 
 /**
  * @brief Чтение накопленного лога для сохранения на SD-карту.

@@ -28,8 +28,167 @@ static bool            s_prev_fix_state = false;
 static TickType_t      s_last_pvt_tick = 0;
 static SemaphoreHandle_t s_pvt_mutex  = NULL;
 
+/* Синхронизация и состояние подсистемы онлайн-мониторинга UBX */
+static portMUX_TYPE      s_mon_spinlock     = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_tx_mutex         = NULL;
+static bool              s_gnss_initialized = false;
+static uint32_t          s_current_baud     = 0;
+static bool              s_ubx_mode         = false;
+
+static app_gnss_frame_event_t s_mon_ring[APP_GNSS_MONITOR_RING_CAP];
+static size_t   s_mon_write_idx = 0;
+static size_t   s_mon_count     = 0;
+static uint32_t s_mon_seq       = 0;
+
+/* Кумулятивная статистика UART/UBX и сохранённая версия из MON-VER */
+static uint64_t   s_rx_bytes_total    = 0;
+static uint64_t   s_tx_bytes_total    = 0;
+static uint32_t   s_rx_frames_total   = 0;
+static uint32_t   s_tx_frames_total   = 0;
+static uint32_t   s_pvt_cnt           = 0;
+static uint32_t   s_dop_cnt           = 0;
+static uint32_t   s_ack_cnt           = 0;
+static uint32_t   s_nak_cnt           = 0;
+static uint32_t   s_mon_ver_cnt       = 0;
+static uint32_t   s_other_cnt         = 0;
+static uint32_t   s_err_cnt           = 0;
+static TickType_t s_last_rx_tick      = 0;
+static TickType_t s_last_tx_tick      = 0;
+static bool       s_has_last_rx       = false;
+static bool       s_has_last_tx       = false;
+static TickType_t s_last_err_log_tick = 0;
+static bool       s_has_err_log       = false;
+static bool       s_has_mon_ver       = false;
+static char       s_sw_version[32]    = {0};
+static char       s_hw_version[16]    = {0};
+
 static const uint32_t s_baud_rates[] = {115200, 9600, 38400, 57600, 19200};
 #define NUM_BAUD_RATES (sizeof(s_baud_rates) / sizeof(s_baud_rates[0]))
+
+/**
+ * @brief Переводит число тиков FreeRTOS в миллисекунды без промежуточного переполнения uint32_t.
+ */
+static inline uint32_t ticks_to_ms_u32(TickType_t ticks)
+{
+    return (uint32_t)(((uint64_t)ticks * 1000ULL) / configTICK_RATE_HZ);
+}
+
+/**
+ * @brief Записывает событие UBX-кадра в кольцевой буфер мониторинга.
+ *        Должна вызываться строго под portENTER_CRITICAL(&s_mon_spinlock).
+ */
+static void mon_push_frame_locked(uint8_t dir, uint8_t msg_class, uint8_t msg_id,
+                                  uint8_t status, uint16_t payload_len,
+                                  const uint8_t *preview, uint8_t preview_len,
+                                  TickType_t now_tick)
+{
+    if (preview_len > sizeof(s_mon_ring[0].preview)) {
+        preview_len = (uint8_t)sizeof(s_mon_ring[0].preview);
+    }
+
+    s_mon_seq++;
+    if (s_mon_seq == 0) {
+        s_mon_seq = 1; // Значение 0 зарезервировано для пустого фильтра since_seq
+    }
+
+    app_gnss_frame_event_t *slot = &s_mon_ring[s_mon_write_idx];
+    slot->seq = s_mon_seq;
+    slot->uptime_ms = ticks_to_ms_u32(now_tick);
+    slot->dir = dir;
+    slot->msg_class = msg_class;
+    slot->msg_id = msg_id;
+    slot->status = status;
+    slot->payload_len = payload_len;
+
+    if (preview != NULL && preview_len > 0) {
+        memcpy(slot->preview, preview, preview_len);
+        slot->preview_len = preview_len;
+    } else {
+        slot->preview_len = 0;
+    }
+    if (slot->preview_len < sizeof(slot->preview)) {
+        memset(&slot->preview[slot->preview_len], 0, sizeof(slot->preview) - slot->preview_len);
+    }
+
+    s_mon_write_idx = (s_mon_write_idx + 1U) % APP_GNSS_MONITOR_RING_CAP;
+    if (s_mon_count < APP_GNSS_MONITOR_RING_CAP) {
+        s_mon_count++;
+    }
+}
+
+/**
+ * @brief Сохраняет строки swVersion/hwVersion из ответа UBX-MON-VER, если длина payload >= 40 байт.
+ */
+static void save_mon_ver_if_valid(const uint8_t *payload, uint16_t len)
+{
+    if (payload == NULL || len < 40) {
+        return;
+    }
+
+    char sw[sizeof(s_sw_version)];
+    char hw[sizeof(s_hw_version)];
+    memset(sw, 0, sizeof(sw));
+    memset(hw, 0, sizeof(hw));
+
+    memcpy(sw, payload, 30);
+    sw[30] = '\0';
+    memcpy(hw, payload + 30, 10);
+    hw[10] = '\0';
+
+    portENTER_CRITICAL(&s_mon_spinlock);
+    memcpy(s_sw_version, sw, sizeof(s_sw_version));
+    memcpy(s_hw_version, hw, sizeof(s_hw_version));
+    s_has_mon_ver = true;
+    portEXIT_CRITICAL(&s_mon_spinlock);
+}
+
+/**
+ * @brief Потокобезопасная отправка UBX-пакета в UART с учётом статистики и опциональной записью в монитор.
+ */
+static int gnss_uart_write_ubx(const uint8_t *data, size_t len, bool record_event)
+{
+    if (data == NULL || len == 0) {
+        return -1;
+    }
+
+    bool locked = false;
+    if (s_tx_mutex != NULL) {
+        if (xSemaphoreTake(s_tx_mutex, pdMS_TO_TICKS(200)) != pdTRUE) {
+            ESP_LOGW(TAG, "GNSS TX mutex timeout");
+            return -1;
+        }
+        locked = true;
+    }
+
+    int written = uart_write_bytes(GNSS_UART_NUM, (const char *)data, len);
+
+    if (locked) {
+        xSemaphoreGive(s_tx_mutex);
+    }
+
+    if (written > 0) {
+        TickType_t now_tick = xTaskGetTickCount();
+        portENTER_CRITICAL(&s_mon_spinlock);
+        s_tx_bytes_total += (uint64_t)written;
+        s_tx_frames_total++;
+        s_last_tx_tick = now_tick;
+        s_has_last_tx = true;
+
+        if (record_event && len >= 6 &&
+            data[0] == UBX_SYNC_CHAR1 && data[1] == UBX_SYNC_CHAR2) {
+            uint8_t cls = data[2];
+            uint8_t id = data[3];
+            uint16_t plen = (uint16_t)data[4] | ((uint16_t)data[5] << 8);
+            uint8_t avail = (len > 6) ? (uint8_t)((len - 6 > 16) ? 16 : (len - 6)) : 0;
+            uint8_t pprev = (plen < avail) ? (uint8_t)plen : avail;
+            mon_push_frame_locked(APP_GNSS_DIR_TX, cls, id, APP_GNSS_FRAME_OK,
+                                  plen, (pprev > 0) ? (data + 6) : NULL, pprev, now_tick);
+        }
+        portEXIT_CRITICAL(&s_mon_spinlock);
+    }
+
+    return written;
+}
 
 /**
  * @brief Зондирование скорости UART GNSS-модуля.
@@ -68,7 +227,7 @@ static bool app_gnss_probe_baud(uint32_t baud, bool *out_ubx_detected)
     size_t cmd_len = ubx_build_mon_ver_poll(poll_cmd);
 
     ubx_parser_init(&s_ubx_parser);
-    uart_write_bytes(GNSS_UART_NUM, (const char *)poll_cmd, cmd_len);
+    gnss_uart_write_ubx(poll_cmd, cmd_len, false);
 
     uint8_t rx_buf[128];
     int rx_len = 0;
@@ -116,6 +275,9 @@ static bool app_gnss_probe_baud(uint32_t baud, bool *out_ubx_detected)
                     parse_errors++;
                 } else if (res == UBX_PARSE_GOT_MON_VER || res == UBX_PARSE_GOT_PVT ||
                     res == UBX_PARSE_GOT_ACK    || res == UBX_PARSE_GOT_OTHER) {
+                    if (res == UBX_PARSE_GOT_MON_VER) {
+                        save_mon_ver_if_valid(s_ubx_parser.payload, s_ubx_parser.payload_len);
+                    }
                     ESP_LOGI(TAG, "UBX response detected at %lu baud!", baud);
                     if (out_ubx_detected != NULL) {
                         *out_ubx_detected = true;
@@ -203,17 +365,39 @@ static void app_gnss_rx_task(void *pvParameters)
     for (;;) {
         int rx_len = uart_read_bytes(GNSS_UART_NUM, rx_buf, sizeof(rx_buf), pdMS_TO_TICKS(50));
         if (rx_len > 0) {
+            TickType_t rx_now = xTaskGetTickCount();
+            portENTER_CRITICAL(&s_mon_spinlock);
+            s_rx_bytes_total += (uint64_t)rx_len;
+            s_last_rx_tick = rx_now;
+            s_has_last_rx = true;
+            portEXIT_CRITICAL(&s_mon_spinlock);
+
             rx_bytes_win += (uint32_t)rx_len;
             for (int i = 0; i < rx_len; i++) {
                 ubx_parse_result_t res = ubx_parser_process_byte(&s_ubx_parser, rx_buf[i]);
 
+                if (res == UBX_PARSE_BUSY) {
+                    continue;
+                }
+
+                TickType_t ev_now = xTaskGetTickCount();
+
                 if (res == UBX_PARSE_GOT_PVT) {
                     pvt_cnt++;
+                    uint8_t pprev = (s_ubx_parser.payload_len > 16) ? 16 : (uint8_t)s_ubx_parser.payload_len;
+                    portENTER_CRITICAL(&s_mon_spinlock);
+                    s_rx_frames_total++;
+                    s_pvt_cnt++;
+                    mon_push_frame_locked(APP_GNSS_DIR_RX, s_ubx_parser.msg_class, s_ubx_parser.msg_id,
+                                          APP_GNSS_FRAME_OK, s_ubx_parser.payload_len,
+                                          s_ubx_parser.payload, pprev, ev_now);
+                    portEXIT_CRITICAL(&s_mon_spinlock);
+
                     xSemaphoreTake(s_pvt_mutex, portMAX_DELAY);
 
                     memcpy(&s_latest_pvt, &s_ubx_parser.last_pvt, sizeof(ubx_nav_pvt_t));
                     s_has_pvt = true;
-                    s_last_pvt_tick = xTaskGetTickCount();
+                    s_last_pvt_tick = ev_now;
 
                     bool current_fix = (s_latest_pvt.fixType == 3 && (s_latest_pvt.flags & 0x01));
                     bool fix_changed = (current_fix != s_prev_fix_state);
@@ -234,6 +418,15 @@ static void app_gnss_rx_task(void *pvParameters)
 
                 } else if (res == UBX_PARSE_GOT_DOP) {
                     dop_cnt++;
+                    uint8_t pprev = (s_ubx_parser.payload_len > 16) ? 16 : (uint8_t)s_ubx_parser.payload_len;
+                    portENTER_CRITICAL(&s_mon_spinlock);
+                    s_rx_frames_total++;
+                    s_dop_cnt++;
+                    mon_push_frame_locked(APP_GNSS_DIR_RX, s_ubx_parser.msg_class, s_ubx_parser.msg_id,
+                                          APP_GNSS_FRAME_OK, s_ubx_parser.payload_len,
+                                          s_ubx_parser.payload, pprev, ev_now);
+                    portEXIT_CRITICAL(&s_mon_spinlock);
+
                     // Сохраняем DOP данные под тем же мьютексом (iTOW связывает их с PVT)
                     xSemaphoreTake(s_pvt_mutex, portMAX_DELAY);
                     memcpy(&s_latest_dop, &s_ubx_parser.last_dop, sizeof(ubx_nav_dop_t));
@@ -241,16 +434,64 @@ static void app_gnss_rx_task(void *pvParameters)
                     xSemaphoreGive(s_pvt_mutex);
                 } else if (res == UBX_PARSE_GOT_ACK) {
                     ack_cnt++;
+                    uint8_t ack_prev[2] = { s_ubx_parser.last_ack.clsID, s_ubx_parser.last_ack.msgID };
+                    portENTER_CRITICAL(&s_mon_spinlock);
+                    s_rx_frames_total++;
+                    s_ack_cnt++;
+                    mon_push_frame_locked(APP_GNSS_DIR_RX, s_ubx_parser.msg_class, s_ubx_parser.msg_id,
+                                          APP_GNSS_FRAME_ACK, s_ubx_parser.payload_len,
+                                          ack_prev, sizeof(ack_prev), ev_now);
+                    portEXIT_CRITICAL(&s_mon_spinlock);
+
                     ESP_LOGI(TAG, "UBX ACK: cls=0x%02X id=0x%02X",
                              s_ubx_parser.last_ack.clsID, s_ubx_parser.last_ack.msgID);
                 } else if (res == UBX_PARSE_GOT_NAK) {
                     nak_cnt++;
+                    uint8_t nak_prev[2] = { s_ubx_parser.last_ack.clsID, s_ubx_parser.last_ack.msgID };
+                    portENTER_CRITICAL(&s_mon_spinlock);
+                    s_rx_frames_total++;
+                    s_nak_cnt++;
+                    mon_push_frame_locked(APP_GNSS_DIR_RX, s_ubx_parser.msg_class, s_ubx_parser.msg_id,
+                                          APP_GNSS_FRAME_NAK, s_ubx_parser.payload_len,
+                                          nak_prev, sizeof(nak_prev), ev_now);
+                    portEXIT_CRITICAL(&s_mon_spinlock);
+
                     ESP_LOGW(TAG, "UBX NAK: cls=0x%02X id=0x%02X",
                              s_ubx_parser.last_ack.clsID, s_ubx_parser.last_ack.msgID);
                 } else if (res == UBX_PARSE_ERROR) {
                     err_cnt++;
-                } else if (res == UBX_PARSE_GOT_OTHER || res == UBX_PARSE_GOT_MON_VER) {
+                    portENTER_CRITICAL(&s_mon_spinlock);
+                    s_err_cnt++;
+                    /* Ограничиваем частоту записи ошибок в кольцо (не чаще 1 раза в 1000 мс) */
+                    if (!s_has_err_log || (ev_now - s_last_err_log_tick) >= pdMS_TO_TICKS(1000)) {
+                        s_last_err_log_tick = ev_now;
+                        s_has_err_log = true;
+                        mon_push_frame_locked(APP_GNSS_DIR_RX, s_ubx_parser.msg_class, s_ubx_parser.msg_id,
+                                              APP_GNSS_FRAME_ERR, s_ubx_parser.payload_len,
+                                              NULL, 0, ev_now);
+                    }
+                    portEXIT_CRITICAL(&s_mon_spinlock);
+                } else if (res == UBX_PARSE_GOT_MON_VER) {
                     other_cnt++;
+                    save_mon_ver_if_valid(s_ubx_parser.payload, s_ubx_parser.payload_len);
+                    uint8_t pprev = (s_ubx_parser.payload_len > 16) ? 16 : (uint8_t)s_ubx_parser.payload_len;
+                    portENTER_CRITICAL(&s_mon_spinlock);
+                    s_rx_frames_total++;
+                    s_mon_ver_cnt++;
+                    mon_push_frame_locked(APP_GNSS_DIR_RX, s_ubx_parser.msg_class, s_ubx_parser.msg_id,
+                                          APP_GNSS_FRAME_OK, s_ubx_parser.payload_len,
+                                          s_ubx_parser.payload, pprev, ev_now);
+                    portEXIT_CRITICAL(&s_mon_spinlock);
+                } else if (res == UBX_PARSE_GOT_OTHER) {
+                    other_cnt++;
+                    uint8_t pprev = (s_ubx_parser.payload_len > 16) ? 16 : (uint8_t)s_ubx_parser.payload_len;
+                    portENTER_CRITICAL(&s_mon_spinlock);
+                    s_rx_frames_total++;
+                    s_other_cnt++;
+                    mon_push_frame_locked(APP_GNSS_DIR_RX, s_ubx_parser.msg_class, s_ubx_parser.msg_id,
+                                          APP_GNSS_FRAME_OK, s_ubx_parser.payload_len,
+                                          s_ubx_parser.payload, pprev, ev_now);
+                    portEXIT_CRITICAL(&s_mon_spinlock);
                 }
             }
         }
@@ -302,6 +543,14 @@ esp_err_t app_gnss_init(void)
         return ESP_ERR_NO_MEM;
     }
 
+    if (s_tx_mutex == NULL) {
+        s_tx_mutex = xSemaphoreCreateMutex();
+        if (s_tx_mutex == NULL) {
+            ESP_LOGE(TAG, "Failed to create GNSS TX mutex!");
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
     uart_config_t default_uart_cfg = {
         .baud_rate  = GNSS_TARGET_BAUD,
         .data_bits  = UART_DATA_8_BITS,
@@ -336,6 +585,11 @@ esp_err_t app_gnss_init(void)
         return ESP_ERR_NOT_FOUND;
     }
 
+    portENTER_CRITICAL(&s_mon_spinlock);
+    s_current_baud = detected_baud;
+    s_ubx_mode = ubx_detected;
+    portEXIT_CRITICAL(&s_mon_spinlock);
+
     // 2. Переключение скорости и/или вывода в UBX-режим через CFG-PRT.
     //
     // CFG-PRT отправляется ВСЕГДА в двух случаях:
@@ -349,7 +603,7 @@ esp_err_t app_gnss_init(void)
 
         uint8_t cfg_prt_cmd[32];
         size_t  prt_len = ubx_build_cfg_prt_baud(cfg_prt_cmd, GNSS_TARGET_BAUD);
-        uart_write_bytes(GNSS_UART_NUM, (const char *)cfg_prt_cmd, prt_len);
+        gnss_uart_write_ubx(cfg_prt_cmd, prt_len, true);
         vTaskDelay(pdMS_TO_TICKS(100));
 
         // Переключаем скорость на стороне ESP32
@@ -361,6 +615,10 @@ esp_err_t app_gnss_init(void)
             ESP_LOGE(TAG, "Failed to verify UBX connection at %d baud!", GNSS_TARGET_BAUD);
             return ESP_ERR_INVALID_RESPONSE;
         }
+        portENTER_CRITICAL(&s_mon_spinlock);
+        s_current_baud = GNSS_TARGET_BAUD;
+        s_ubx_mode = true;
+        portEXIT_CRITICAL(&s_mon_spinlock);
         ESP_LOGI(TAG, "GNSS UART baudrate successfully switched to %d!", GNSS_TARGET_BAUD);
 
     } else if (!ubx_detected) {
@@ -369,7 +627,7 @@ esp_err_t app_gnss_init(void)
 
         uint8_t cfg_prt_cmd[32];
         size_t  prt_len = ubx_build_cfg_prt_baud(cfg_prt_cmd, GNSS_TARGET_BAUD);
-        uart_write_bytes(GNSS_UART_NUM, (const char *)cfg_prt_cmd, prt_len);
+        gnss_uart_write_ubx(cfg_prt_cmd, prt_len, true);
         vTaskDelay(pdMS_TO_TICKS(150));
 
         // Повторная верификация: ожидаем UBX-ответ
@@ -377,6 +635,10 @@ esp_err_t app_gnss_init(void)
             ESP_LOGE(TAG, "Failed to switch GNSS to UBX output mode!");
             return ESP_ERR_INVALID_RESPONSE;
         }
+        portENTER_CRITICAL(&s_mon_spinlock);
+        s_current_baud = GNSS_TARGET_BAUD;
+        s_ubx_mode = true;
+        portEXIT_CRITICAL(&s_mon_spinlock);
         ESP_LOGI(TAG, "GNSS successfully switched to UBX output mode.");
 
     } else {
@@ -392,13 +654,13 @@ esp_err_t app_gnss_init(void)
 
     // Включаем NAV-PVT (0x01/0x07) — основной источник координат, времени и скорости
     msg_len = ubx_build_cfg_msg(cfg_msg_cmd, UBX_CLASS_NAV, UBX_NAV_PVT, 1);
-    uart_write_bytes(GNSS_UART_NUM, (const char *)cfg_msg_cmd, msg_len);
+    gnss_uart_write_ubx(cfg_msg_cmd, msg_len, true);
     ESP_LOGI(TAG, "Sent UBX-CFG-MSG: enable NAV-PVT (rate=1)");
     vTaskDelay(pdMS_TO_TICKS(50));
 
     // Включаем NAV-DOP (0x01/0x04) — коэффициенты точности (hDOP, vDOP, pDOP и др.)
     msg_len = ubx_build_cfg_msg(cfg_msg_cmd, UBX_CLASS_NAV, UBX_NAV_DOP, 1);
-    uart_write_bytes(GNSS_UART_NUM, (const char *)cfg_msg_cmd, msg_len);
+    gnss_uart_write_ubx(cfg_msg_cmd, msg_len, true);
     ESP_LOGI(TAG, "Sent UBX-CFG-MSG: enable NAV-DOP (rate=1)");
     vTaskDelay(pdMS_TO_TICKS(50));
 
@@ -406,7 +668,7 @@ esp_err_t app_gnss_init(void)
     if (g_app_config.pdop_mask > 0 || g_app_config.pacc_mask > 0) {
         uint8_t cfg_nav5_cmd[48];
         size_t  nav5_len = ubx_build_cfg_nav5(cfg_nav5_cmd, g_app_config.pdop_mask, g_app_config.pacc_mask);
-        uart_write_bytes(GNSS_UART_NUM, (const char *)cfg_nav5_cmd, nav5_len);
+        gnss_uart_write_ubx(cfg_nav5_cmd, nav5_len, true);
         uint16_t pdop_pkt = (uint16_t)cfg_nav5_cmd[6 + 14] | ((uint16_t)cfg_nav5_cmd[6 + 15] << 8);
         uint16_t pacc_pkt = (uint16_t)cfg_nav5_cmd[6 + 18] | ((uint16_t)cfg_nav5_cmd[6 + 19] << 8);
         ESP_LOGI(TAG, "Sent UBX-CFG-NAV5: cfg(pdop=%u, pacc=%u) -> applyMask=0x%02X%02X, pDop=%u, pAcc=%u",
@@ -421,7 +683,7 @@ esp_err_t app_gnss_init(void)
     // 5. Установка частоты навигационных решений: 1 Гц (1000 мс)
     uint8_t cfg_rate_cmd[16];
     size_t  rate_len = ubx_build_cfg_rate(cfg_rate_cmd, 1000);
-    uart_write_bytes(GNSS_UART_NUM, (const char *)cfg_rate_cmd, rate_len);
+    gnss_uart_write_ubx(cfg_rate_cmd, rate_len, true);
     ESP_LOGI(TAG, "Sent UBX-CFG-RATE: 1000 ms (1 Hz)");
     vTaskDelay(pdMS_TO_TICKS(50));
 
@@ -429,7 +691,14 @@ esp_err_t app_gnss_init(void)
     ubx_parser_init(&s_ubx_parser);
 
     // 7. Запуск задачи постоянного приёма данных GNSS на ядре 1
-    xTaskCreatePinnedToCore(app_gnss_rx_task, "gnss_rx_task", 4096, NULL, 5, NULL, 1);
+    if (xTaskCreatePinnedToCore(app_gnss_rx_task, "gnss_rx_task", 4096, NULL, 5, NULL, 1) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create GNSS RX task!");
+        return ESP_ERR_NO_MEM;
+    }
+
+    portENTER_CRITICAL(&s_mon_spinlock);
+    s_gnss_initialized = true;
+    portEXIT_CRITICAL(&s_mon_spinlock);
 
     ESP_LOGI(TAG, "GNSS initialization complete. Waiting for fix...");
     return ESP_OK;
@@ -503,4 +772,130 @@ bool app_gnss_is_fix_valid(void)
     bool valid = (s_latest_pvt.fixType == 3 && (s_latest_pvt.flags & 0x01));
     xSemaphoreGive(s_pvt_mutex);
     return valid;
+}
+
+void app_gnss_get_stats(app_gnss_stats_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+
+    memset(out, 0, sizeof(*out));
+    TickType_t now_tick = xTaskGetTickCount();
+
+    portENTER_CRITICAL(&s_mon_spinlock);
+    out->baudrate = s_current_baud;
+    out->ubx_mode = s_ubx_mode;
+    out->initialized = s_gnss_initialized;
+    out->rx_bytes_total = s_rx_bytes_total;
+    out->tx_bytes_total = s_tx_bytes_total;
+    out->rx_frames_total = s_rx_frames_total;
+    out->tx_frames_total = s_tx_frames_total;
+    out->pvt_cnt = s_pvt_cnt;
+    out->dop_cnt = s_dop_cnt;
+    out->ack_cnt = s_ack_cnt;
+    out->nak_cnt = s_nak_cnt;
+    out->mon_ver_cnt = s_mon_ver_cnt;
+    out->other_cnt = s_other_cnt;
+    out->err_cnt = s_err_cnt;
+    out->has_last_rx = s_has_last_rx;
+    out->last_rx_age_ms = s_has_last_rx ? ticks_to_ms_u32(now_tick - s_last_rx_tick) : 0;
+    out->has_last_tx = s_has_last_tx;
+    out->last_tx_age_ms = s_has_last_tx ? ticks_to_ms_u32(now_tick - s_last_tx_tick) : 0;
+    out->has_mon_ver = s_has_mon_ver;
+    memcpy(out->sw_version, s_sw_version, sizeof(out->sw_version));
+    memcpy(out->hw_version, s_hw_version, sizeof(out->hw_version));
+    out->latest_seq = s_mon_seq;
+    out->dropped_before_seq = (s_mon_count > 0) ? (s_mon_seq - (uint32_t)s_mon_count) : s_mon_seq;
+    portEXIT_CRITICAL(&s_mon_spinlock);
+
+    /* Возраст PVT читаем отдельно под s_pvt_mutex (без вложения мьютекса в spinlock) */
+    if (s_pvt_mutex != NULL) {
+        xSemaphoreTake(s_pvt_mutex, portMAX_DELAY);
+        out->has_last_pvt = s_has_pvt;
+        out->last_pvt_age_ms = s_has_pvt ? ticks_to_ms_u32(now_tick - s_last_pvt_tick) : 0;
+        xSemaphoreGive(s_pvt_mutex);
+    }
+}
+
+size_t app_gnss_get_monitor_frames(uint32_t since_seq, int dir_filter,
+                                   app_gnss_frame_event_t *out_frames, size_t max_frames,
+                                   uint32_t *out_latest_seq, uint32_t *out_dropped_before)
+{
+    size_t copied = 0;
+
+    portENTER_CRITICAL(&s_mon_spinlock);
+    uint32_t latest_seq = s_mon_seq;
+    uint32_t oldest_seq = (s_mon_count > 0) ? (s_mon_seq - (uint32_t)s_mon_count + 1U) : (s_mon_seq + 1U);
+    uint32_t dropped_before = (since_seq > 0 && since_seq < UINT32_MAX && oldest_seq > since_seq + 1U)
+                                  ? (oldest_seq - 1U)
+                                  : 0;
+
+    if (out_frames != NULL && max_frames > 0 && s_mon_count > 0) {
+        size_t start_idx = (s_mon_write_idx + APP_GNSS_MONITOR_RING_CAP - s_mon_count) % APP_GNSS_MONITOR_RING_CAP;
+        for (size_t i = 0; i < s_mon_count && copied < max_frames; i++) {
+            size_t idx = (start_idx + i) % APP_GNSS_MONITOR_RING_CAP;
+            const app_gnss_frame_event_t *ev = &s_mon_ring[idx];
+            if (ev->seq <= since_seq) {
+                continue;
+            }
+            if (dir_filter >= 0 && ev->dir != (uint8_t)dir_filter) {
+                continue;
+            }
+            out_frames[copied++] = *ev;
+        }
+    }
+    portEXIT_CRITICAL(&s_mon_spinlock);
+
+    if (out_latest_seq != NULL) {
+        *out_latest_seq = latest_seq;
+    }
+    if (out_dropped_before != NULL) {
+        *out_dropped_before = dropped_before;
+    }
+
+    return copied;
+}
+
+void app_gnss_clear_monitor(void)
+{
+    portENTER_CRITICAL(&s_mon_spinlock);
+    s_mon_write_idx = 0;
+    s_mon_count = 0;
+    /* s_mon_seq не сбрасываем, чтобы внешние клиенты с since_seq не теряли монотонность */
+    portEXIT_CRITICAL(&s_mon_spinlock);
+}
+
+esp_err_t app_gnss_poll_ubx(uint8_t msg_class, uint8_t msg_id)
+{
+    /* Разрешены только безопасные read-only Poll-запросы */
+    bool allowed = (msg_class == UBX_CLASS_MON && msg_id == UBX_MON_VER) ||
+                   (msg_class == UBX_CLASS_NAV && msg_id == UBX_NAV_PVT) ||
+                   (msg_class == UBX_CLASS_NAV && msg_id == UBX_NAV_DOP);
+    if (!allowed) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    portENTER_CRITICAL(&s_mon_spinlock);
+    bool initialized = s_gnss_initialized;
+    portEXIT_CRITICAL(&s_mon_spinlock);
+
+    if (!initialized || s_tx_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    uint8_t frame[8] = {
+        UBX_SYNC_CHAR1,
+        UBX_SYNC_CHAR2,
+        msg_class,
+        msg_id,
+        0x00,
+        0x00,
+        0x00,
+        0x00
+    };
+    ubx_calc_checksum(&frame[2], 4, &frame[6], &frame[7]);
+
+    int written = gnss_uart_write_ubx(frame, sizeof(frame), true);
+    return (written == (int)sizeof(frame)) ? ESP_OK : ESP_FAIL;
 }

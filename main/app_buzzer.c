@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 #include "esp_log.h"
 
 static const char *TAG = "BUZZER";
@@ -15,6 +16,30 @@ static const char *TAG = "BUZZER";
 /* Мьютекс защищает LEDC-драйвер от конкурентного воспроизведения из разных задач */
 SemaphoreHandle_t g_buzzer_mutex = NULL;
 static bool s_initialized = false;
+
+typedef struct {
+    bool               is_tone;     // true — одиночный тон, false — системный паттерн
+    app_buzzer_sound_t sound;       // Тип паттерна
+    uint32_t           freq_hz;     // Частота одиночного тона (Гц)
+    uint32_t           duration_ms; // Длительность одиночного тона (мс)
+} buzzer_cmd_t;
+
+#define BUZZER_QUEUE_LEN 4
+static QueueHandle_t s_buzzer_queue = NULL;
+
+static void buzzer_task(void *pvParameters)
+{
+    buzzer_cmd_t cmd;
+    for (;;) {
+        if (xQueueReceive(s_buzzer_queue, &cmd, portMAX_DELAY) == pdTRUE) {
+            if (cmd.is_tone) {
+                app_buzzer_play_tone(cmd.freq_hz, cmd.duration_ms);
+            } else {
+                app_buzzer_play(cmd.sound);
+            }
+        }
+    }
+}
 
 #define LEDC_BUZZER_TIMER       LEDC_TIMER_0
 #define LEDC_BUZZER_MODE        LEDC_LOW_SPEED_MODE
@@ -62,6 +87,23 @@ esp_err_t app_buzzer_init(void)
     g_buzzer_mutex = xSemaphoreCreateMutex();
     if (g_buzzer_mutex == NULL) {
         ESP_LOGE(TAG, "Failed to create buzzer mutex!");
+        return ESP_ERR_NO_MEM;
+    }
+
+    s_buzzer_queue = xQueueCreate(BUZZER_QUEUE_LEN, sizeof(buzzer_cmd_t));
+    if (s_buzzer_queue == NULL) {
+        ESP_LOGE(TAG, "Failed to create buzzer queue!");
+        vSemaphoreDelete(g_buzzer_mutex);
+        g_buzzer_mutex = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+
+    if (xTaskCreatePinnedToCore(buzzer_task, "buzzer_task", 2048, NULL, 2, NULL, 1) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create buzzer task!");
+        vQueueDelete(s_buzzer_queue);
+        s_buzzer_queue = NULL;
+        vSemaphoreDelete(g_buzzer_mutex);
+        g_buzzer_mutex = NULL;
         return ESP_ERR_NO_MEM;
     }
 
@@ -154,4 +196,50 @@ void app_buzzer_play(app_buzzer_sound_t sound)
     if (g_buzzer_mutex != NULL) {
         xSemaphoreGive(g_buzzer_mutex);
     }
+}
+
+esp_err_t app_buzzer_play_async(app_buzzer_sound_t sound)
+{
+    if (!s_initialized || s_buzzer_queue == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* Разрешены только штатные сигналы; APP_BUZZER_FATAL оставлен для синхронного аварийного пути */
+    if (sound != APP_BUZZER_STARTUP &&
+        sound != APP_BUZZER_FILE_ROTATE &&
+        sound != APP_BUZZER_FTP_SUCCESS) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    buzzer_cmd_t cmd = {
+        .is_tone = false,
+        .sound = sound,
+        .freq_hz = 0,
+        .duration_ms = 0
+    };
+
+    return (xQueueSend(s_buzzer_queue, &cmd, 0) == pdTRUE) ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+esp_err_t app_buzzer_play_tone_async(uint32_t freq_hz, uint32_t duration_ms)
+{
+    if (!s_initialized || s_buzzer_queue == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (duration_ms < 1 || duration_ms > 2000) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (freq_hz != 0 && (freq_hz < 100 || freq_hz > 10000)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    buzzer_cmd_t cmd = {
+        .is_tone = true,
+        .sound = APP_BUZZER_STARTUP,
+        .freq_hz = freq_hz,
+        .duration_ms = duration_ms
+    };
+
+    return (xQueueSend(s_buzzer_queue, &cmd, 0) == pdTRUE) ? ESP_OK : ESP_ERR_TIMEOUT;
 }

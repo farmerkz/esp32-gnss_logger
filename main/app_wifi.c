@@ -17,9 +17,12 @@ static const char *TAG = "WIFI_FSM";
 
 EventGroupHandle_t g_network_event_group;
 
-// Локальные флаги, разделяемые между event_handler и wifi_fsm_task
+// Локальные флаги и состояние, разделяемые между event_handler, wifi_fsm_task и API статуса
 static volatile bool s_is_connected = false;
 static volatile bool s_disconnect_expected = false;
+static volatile int s_retry_count = 0;
+static volatile app_wifi_state_t s_wifi_state = APP_WIFI_STATE_IDLE;
+static volatile int s_last_disc_reason = 0;
 static esp_netif_t *s_netif_sta = NULL;
 
 static void event_handler(void *arg, esp_event_base_t event_base,
@@ -33,6 +36,10 @@ static void event_handler(void *arg, esp_event_base_t event_base,
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *disc = (wifi_event_sta_disconnected_t *)event_data;
         s_is_connected = false;
+        s_last_disc_reason = (int)disc->reason;
+        if (s_wifi_state == APP_WIFI_STATE_CONNECTED) {
+            s_wifi_state = s_disconnect_expected ? APP_WIFI_STATE_IDLE : APP_WIFI_STATE_CONNECTING;
+        }
         xEventGroupClearBits(g_network_event_group, BIT_WIFI_CONNECTED);
         xEventGroupSetBits(g_network_event_group, BIT_WIFI_DISCONNECTED);
         if (!s_disconnect_expected) {
@@ -44,6 +51,7 @@ static void event_handler(void *arg, esp_event_base_t event_base,
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         ESP_LOGI(TAG, "Got IP address: " IPSTR, IP2STR(&event->ip_info.ip));
         s_is_connected = true;
+        s_wifi_state = APP_WIFI_STATE_CONNECTED;
         xEventGroupClearBits(g_network_event_group, BIT_WIFI_DISCONNECTED);
         xEventGroupSetBits(g_network_event_group, BIT_WIFI_CONNECTED);
     }
@@ -51,11 +59,12 @@ static void event_handler(void *arg, esp_event_base_t event_base,
 
 static void app_wifi_task(void *pvParameters)
 {
-    int retry_count = 0;
     const int MAX_RETRIES = 6;
 
     for (;;) {
         // Ожидание появления AP от сканера
+        s_wifi_state = APP_WIFI_STATE_IDLE;
+        s_retry_count = 0;
         ESP_LOGI(TAG, "WIFI_IDLE: Waiting for BIT_AP_AVAILABLE...");
         xEventGroupWaitBits(g_network_event_group, BIT_AP_AVAILABLE,
                             pdFALSE, pdFALSE, portMAX_DELAY);
@@ -74,24 +83,26 @@ static void app_wifi_task(void *pvParameters)
 
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
         
-        retry_count = 0;
+        s_retry_count = 0;
         s_disconnect_expected = false;
+        s_wifi_state = APP_WIFI_STATE_CONNECTING;
 
         bool locked = false;
 
-        while (retry_count < MAX_RETRIES) {
+        while (s_retry_count < MAX_RETRIES) {
             // Если AP_AVAILABLE пропал (например, внешне сбросили) - выходим из цикла
             if (!(xEventGroupGetBits(g_network_event_group) & BIT_AP_AVAILABLE)) {
                 break;
             }
 
             if (!s_is_connected) {
-                if (retry_count > 0) {
+                s_wifi_state = APP_WIFI_STATE_CONNECTING;
+                if (s_retry_count > 0) {
                     esp_wifi_disconnect();
                     vTaskDelay(pdMS_TO_TICKS(100));
                 }
                 ESP_LOGI(TAG, "Connecting to SSID '%s' (attempt %d/%d)...",
-                         g_app_config.wifi_ssid, retry_count + 1, MAX_RETRIES);
+                         g_app_config.wifi_ssid, s_retry_count + 1, MAX_RETRIES);
                 esp_wifi_connect();
                 // Ждем либо получения IP (BIT_WIFI_CONNECTED), либо мы сами отвалимся и retry++
                 // Для этого ждем 15 секунд на попытку
@@ -100,7 +111,8 @@ static void app_wifi_task(void *pvParameters)
                                                        pdFALSE, pdFALSE, 
                                                        pdMS_TO_TICKS(15000));
                 if (bits & BIT_WIFI_CONNECTED) {
-                    retry_count = 0; // Сброс счетчика при успешном получении IP
+                    s_retry_count = 0; // Сброс счетчика при успешном получении IP
+                    s_wifi_state = APP_WIFI_STATE_CONNECTED;
                     // Ждем разрыва связи или пропажи BIT_AP_AVAILABLE
                     while ((xEventGroupGetBits(g_network_event_group) & BIT_WIFI_CONNECTED) &&
                            (xEventGroupGetBits(g_network_event_group) & BIT_AP_AVAILABLE)) {
@@ -111,11 +123,12 @@ static void app_wifi_task(void *pvParameters)
                              (exit_bits & BIT_WIFI_CONNECTED) != 0,
                              (exit_bits & BIT_AP_AVAILABLE) != 0);
                 } else {
-                    retry_count++;
-                    ESP_LOGW(TAG, "Connection attempt %d/%d failed.", retry_count, MAX_RETRIES);
+                    s_retry_count++;
+                    ESP_LOGW(TAG, "Connection attempt %d/%d failed.", s_retry_count, MAX_RETRIES);
                 }
             } else {
                 // Уже подключены, ждем обрыва связи
+                s_wifi_state = APP_WIFI_STATE_CONNECTED;
                 while ((xEventGroupGetBits(g_network_event_group) & BIT_WIFI_CONNECTED) &&
                        (xEventGroupGetBits(g_network_event_group) & BIT_AP_AVAILABLE)) {
                     vTaskDelay(pdMS_TO_TICKS(1000));
@@ -127,7 +140,7 @@ static void app_wifi_task(void *pvParameters)
                 break;
             }
 
-            if (retry_count >= MAX_RETRIES) {
+            if (s_retry_count >= MAX_RETRIES) {
                 locked = true;
                 break;
             }
@@ -145,6 +158,7 @@ static void app_wifi_task(void *pvParameters)
         s_is_connected = false;
 
         if (locked) {
+            s_wifi_state = APP_WIFI_STATE_LOCKED;
             ESP_LOGE(TAG, "WIFI_LOCKED: %d retries failed. Setting BIT_WIFI_FAILED.", MAX_RETRIES);
             xEventGroupSetBits(g_network_event_group, BIT_WIFI_FAILED);
             
@@ -156,12 +170,21 @@ static void app_wifi_task(void *pvParameters)
             // Блокировка снята
             ESP_LOGI(TAG, "AP absence confirmed. Clearing BIT_WIFI_FAILED.");
             xEventGroupClearBits(g_network_event_group, BIT_WIFI_FAILED);
+            s_wifi_state = APP_WIFI_STATE_IDLE;
+        } else {
+            s_wifi_state = APP_WIFI_STATE_IDLE;
         }
     }
 }
 
 esp_err_t app_wifi_init(void)
 {
+    s_is_connected = false;
+    s_disconnect_expected = false;
+    s_retry_count = 0;
+    s_wifi_state = APP_WIFI_STATE_IDLE;
+    s_last_disc_reason = 0;
+
     g_network_event_group = xEventGroupCreate();
     xEventGroupSetBits(g_network_event_group, BIT_WIFI_DISCONNECTED);
 
@@ -196,4 +219,44 @@ esp_err_t app_wifi_init(void)
 bool app_wifi_is_connected(void)
 {
     return s_is_connected;
+}
+
+void app_wifi_get_status(app_wifi_status_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+
+    memset(out, 0, sizeof(*out));
+    out->connected = s_is_connected;
+    out->state = s_wifi_state;
+    strncpy(out->target_ssid, g_app_config.wifi_ssid, sizeof(out->target_ssid) - 1);
+    out->target_ssid[sizeof(out->target_ssid) - 1] = '\0';
+    out->retry_count = s_retry_count;
+    out->last_disconnect_reason = s_last_disc_reason;
+    out->event_bits = g_network_event_group ? (uint32_t)xEventGroupGetBits(g_network_event_group) : 0;
+
+    if (out->connected && s_netif_sta != NULL) {
+        esp_netif_ip_info_t ip_info;
+        memset(&ip_info, 0, sizeof(ip_info));
+        if (esp_netif_get_ip_info(s_netif_sta, &ip_info) == ESP_OK) {
+            snprintf(out->ip, sizeof(out->ip), IPSTR, IP2STR(&ip_info.ip));
+            snprintf(out->netmask, sizeof(out->netmask), IPSTR, IP2STR(&ip_info.netmask));
+            snprintf(out->gateway, sizeof(out->gateway), IPSTR, IP2STR(&ip_info.gw));
+        }
+    }
+
+    if (out->connected) {
+        wifi_ap_record_t ap_info;
+        memset(&ap_info, 0, sizeof(ap_info));
+        if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+            memcpy(out->connected_ssid, ap_info.ssid, sizeof(out->connected_ssid) - 1);
+            out->connected_ssid[sizeof(out->connected_ssid) - 1] = '\0';
+            out->rssi_dbm = ap_info.rssi;
+            out->channel = ap_info.primary;
+            snprintf(out->bssid, sizeof(out->bssid), "%02X:%02X:%02X:%02X:%02X:%02X",
+                     ap_info.bssid[0], ap_info.bssid[1], ap_info.bssid[2],
+                     ap_info.bssid[3], ap_info.bssid[4], ap_info.bssid[5]);
+        }
+    }
 }

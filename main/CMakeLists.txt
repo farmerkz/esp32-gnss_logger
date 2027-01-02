@@ -11,6 +11,11 @@ idf_component_register(
         "app_ftp.c"
         "app_ota.c"
         "app_log_buffer.c"
+        "app_api.c"
+        "app_api_system.c"
+        "app_api_gnss.c"
+        "app_api_network.c"
+        "app_api_storage.c"
         "app_webserver.c"
     INCLUDE_DIRS "."
     REQUIRES 
