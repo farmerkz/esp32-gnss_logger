@@ -1,3 +1,10 @@
+# [1.3.0](https://github.com/farmerkz/esp32-gnss_logger/compare/v1.2.0...v1.3.0) (2027-01-02)
+
+
+### Features
+
+* **api:** добавить REST API v1, спецификацию OpenAPI 3.0.3 и обновить веб-интерфейс ([1bca913](https://github.com/farmerkz/esp32-gnss_logger/commit/1bca913def07acc212cd1380a502ba67ae99a515))
+
 # [1.2.0](https://github.com/farmerkz/esp32-gnss_logger/compare/v1.1.1...v1.2.0) (2026-12-31)
 
 
