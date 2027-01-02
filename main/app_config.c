@@ -45,6 +45,8 @@ void app_config_get_defaults(app_config_t *cfg)
     memset(cfg->webserver_user, 0, sizeof(cfg->webserver_user));
     memset(cfg->webserver_passwd, 0, sizeof(cfg->webserver_passwd));
     cfg->min_track_size = 1000; // Минимальный размер файла для переноса (байт)
+    memset(cfg->api_token, 0, sizeof(cfg->api_token));     // По умолчанию пусто
+    memset(cfg->cors_origin, 0, sizeof(cfg->cors_origin)); // По умолчанию пусто
 }
 
 static void app_config_set_defaults(app_config_t *cfg)
@@ -236,6 +238,22 @@ static bool app_config_parse_json(const char *json_str, app_config_t *cfg)
         cfg->min_track_size = (uint32_t)mts_item->valuedouble;
     }
 
+    /* api_token: Bearer-токен для доступа к REST API */
+    cJSON *api_token_item = cJSON_GetObjectItem(json, "api_token");
+    if (!api_token_item) api_token_item = cJSON_GetObjectItem(json, "apitoken");
+    if (api_token_item && cJSON_IsString(api_token_item)) {
+        strncpy(cfg->api_token, api_token_item->valuestring, sizeof(cfg->api_token) - 1);
+        cfg->api_token[sizeof(cfg->api_token) - 1] = '\0';
+    }
+
+    /* cors_origin: разрешённый Origin для заголовков CORS */
+    cJSON *cors_item = cJSON_GetObjectItem(json, "cors_origin");
+    if (!cors_item) cors_item = cJSON_GetObjectItem(json, "corsorigin");
+    if (cors_item && cJSON_IsString(cors_item)) {
+        strncpy(cfg->cors_origin, cors_item->valuestring, sizeof(cfg->cors_origin) - 1);
+        cfg->cors_origin[sizeof(cfg->cors_origin) - 1] = '\0';
+    }
+
     cJSON_Delete(json);
     return true;
 }
@@ -390,79 +408,80 @@ static bool copy_file_synced_locked(const char *src, const char *dst)
     return true;
 }
 
-esp_err_t app_config_save_json_file_only(const char *json_str)
+/* Атомарное сохранение отличий cfg от значений по умолчанию в /sdcard/config.json */
+static esp_err_t save_config_cjson_diff_to_sd(const app_config_t *cfg)
 {
-    if (json_str == NULL) {
+    if (cfg == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
 
     app_config_t def_cfg;
     app_config_get_defaults(&def_cfg);
 
-    app_config_t parsed_cfg = def_cfg;
-    if (!app_config_parse_json(json_str, &parsed_cfg)) {
-        ESP_LOGE(TAG, "Failed to parse JSON string for SD file save");
-        return ESP_ERR_INVALID_ARG;
-    }
-
     cJSON *filtered = cJSON_CreateObject();
     if (filtered == NULL) {
         return ESP_ERR_NO_MEM;
     }
 
-    if (strcmp(parsed_cfg.wifi_ssid, def_cfg.wifi_ssid) != 0) {
-        cJSON_AddStringToObject(filtered, "ssid", parsed_cfg.wifi_ssid);
+    if (strcmp(cfg->wifi_ssid, def_cfg.wifi_ssid) != 0) {
+        cJSON_AddStringToObject(filtered, "ssid", cfg->wifi_ssid);
     }
-    if (strcmp(parsed_cfg.wifi_passwd, def_cfg.wifi_passwd) != 0) {
-        cJSON_AddStringToObject(filtered, "wifipasswd", parsed_cfg.wifi_passwd);
+    if (strcmp(cfg->wifi_passwd, def_cfg.wifi_passwd) != 0) {
+        cJSON_AddStringToObject(filtered, "wifipasswd", cfg->wifi_passwd);
     }
-    if (strcmp(parsed_cfg.ftp_address, def_cfg.ftp_address) != 0) {
-        cJSON_AddStringToObject(filtered, "ftpaddress", parsed_cfg.ftp_address);
+    if (strcmp(cfg->ftp_address, def_cfg.ftp_address) != 0) {
+        cJSON_AddStringToObject(filtered, "ftpaddress", cfg->ftp_address);
     }
-    if (strcmp(parsed_cfg.ftp_user, def_cfg.ftp_user) != 0) {
-        cJSON_AddStringToObject(filtered, "ftpuser", parsed_cfg.ftp_user);
+    if (strcmp(cfg->ftp_user, def_cfg.ftp_user) != 0) {
+        cJSON_AddStringToObject(filtered, "ftpuser", cfg->ftp_user);
     }
-    if (strcmp(parsed_cfg.ftp_passwd, def_cfg.ftp_passwd) != 0) {
-        cJSON_AddStringToObject(filtered, "ftppassword", parsed_cfg.ftp_passwd);
+    if (strcmp(cfg->ftp_passwd, def_cfg.ftp_passwd) != 0) {
+        cJSON_AddStringToObject(filtered, "ftppassword", cfg->ftp_passwd);
     }
-    if (parsed_cfg.ftp_port != def_cfg.ftp_port) {
-        cJSON_AddNumberToObject(filtered, "ftpport", parsed_cfg.ftp_port);
+    if (cfg->ftp_port != def_cfg.ftp_port) {
+        cJSON_AddNumberToObject(filtered, "ftpport", cfg->ftp_port);
     }
-    if (parsed_cfg.filesize_limit != def_cfg.filesize_limit) {
-        cJSON_AddNumberToObject(filtered, "filesize", parsed_cfg.filesize_limit);
+    if (cfg->filesize_limit != def_cfg.filesize_limit) {
+        cJSON_AddNumberToObject(filtered, "filesize", cfg->filesize_limit);
     }
-    if (parsed_cfg.gps_send != def_cfg.gps_send) {
-        cJSON_AddBoolToObject(filtered, "gpssend", parsed_cfg.gps_send);
+    if (cfg->gps_send != def_cfg.gps_send) {
+        cJSON_AddBoolToObject(filtered, "gpssend", cfg->gps_send);
     }
-    if (parsed_cfg.wifi_send != def_cfg.wifi_send) {
-        cJSON_AddBoolToObject(filtered, "wifisend", parsed_cfg.wifi_send);
+    if (cfg->wifi_send != def_cfg.wifi_send) {
+        cJSON_AddBoolToObject(filtered, "wifisend", cfg->wifi_send);
     }
-    if (parsed_cfg.ftp_beep != def_cfg.ftp_beep) {
-        cJSON_AddBoolToObject(filtered, "ftpbeep", parsed_cfg.ftp_beep);
+    if (cfg->ftp_beep != def_cfg.ftp_beep) {
+        cJSON_AddBoolToObject(filtered, "ftpbeep", cfg->ftp_beep);
     }
-    if (strcmp(parsed_cfg.module_id, def_cfg.module_id) != 0) {
-        cJSON_AddStringToObject(filtered, "moduleid", parsed_cfg.module_id);
+    if (strcmp(cfg->module_id, def_cfg.module_id) != 0) {
+        cJSON_AddStringToObject(filtered, "moduleid", cfg->module_id);
     }
-    if (parsed_cfg.pacc_mask != def_cfg.pacc_mask) {
-        cJSON_AddNumberToObject(filtered, "paccmask", parsed_cfg.pacc_mask);
+    if (cfg->pacc_mask != def_cfg.pacc_mask) {
+        cJSON_AddNumberToObject(filtered, "paccmask", cfg->pacc_mask);
     }
-    if (parsed_cfg.pdop_mask != def_cfg.pdop_mask) {
-        cJSON_AddNumberToObject(filtered, "pdopmask", parsed_cfg.pdop_mask);
+    if (cfg->pdop_mask != def_cfg.pdop_mask) {
+        cJSON_AddNumberToObject(filtered, "pdopmask", cfg->pdop_mask);
     }
-    if (parsed_cfg.timezone_offset != def_cfg.timezone_offset) {
-        cJSON_AddNumberToObject(filtered, "timezone", parsed_cfg.timezone_offset);
+    if (cfg->timezone_offset != def_cfg.timezone_offset) {
+        cJSON_AddNumberToObject(filtered, "timezone", cfg->timezone_offset);
     }
-    if (parsed_cfg.webserver_enable != def_cfg.webserver_enable) {
-        cJSON_AddBoolToObject(filtered, "webserverenable", parsed_cfg.webserver_enable);
+    if (cfg->webserver_enable != def_cfg.webserver_enable) {
+        cJSON_AddBoolToObject(filtered, "webserverenable", cfg->webserver_enable);
     }
-    if (strcmp(parsed_cfg.webserver_user, def_cfg.webserver_user) != 0) {
-        cJSON_AddStringToObject(filtered, "webuser", parsed_cfg.webserver_user);
+    if (strcmp(cfg->webserver_user, def_cfg.webserver_user) != 0) {
+        cJSON_AddStringToObject(filtered, "webuser", cfg->webserver_user);
     }
-    if (strcmp(parsed_cfg.webserver_passwd, def_cfg.webserver_passwd) != 0) {
-        cJSON_AddStringToObject(filtered, "webpassword", parsed_cfg.webserver_passwd);
+    if (strcmp(cfg->webserver_passwd, def_cfg.webserver_passwd) != 0) {
+        cJSON_AddStringToObject(filtered, "webpassword", cfg->webserver_passwd);
     }
-    if (parsed_cfg.min_track_size != def_cfg.min_track_size) {
-        cJSON_AddNumberToObject(filtered, "min_track_size", parsed_cfg.min_track_size);
+    if (cfg->min_track_size != def_cfg.min_track_size) {
+        cJSON_AddNumberToObject(filtered, "min_track_size", cfg->min_track_size);
+    }
+    if (strcmp(cfg->api_token, def_cfg.api_token) != 0) {
+        cJSON_AddStringToObject(filtered, "api_token", cfg->api_token);
+    }
+    if (strcmp(cfg->cors_origin, def_cfg.cors_origin) != 0) {
+        cJSON_AddStringToObject(filtered, "cors_origin", cfg->cors_origin);
     }
 
     char *formatted_json = cJSON_Print(filtered);
@@ -534,5 +553,30 @@ esp_err_t app_config_save_json_file_only(const char *json_str)
 
     ESP_LOGI(TAG, "Configuration atomically saved ONLY to SD file %s", CONFIG_FILE_PATH);
     return ESP_OK;
+}
+
+esp_err_t app_config_save_json_file_only(const char *json_str)
+{
+    if (json_str == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    app_config_t parsed_cfg;
+    app_config_get_defaults(&parsed_cfg);
+    if (!app_config_parse_json(json_str, &parsed_cfg)) {
+        ESP_LOGE(TAG, "Failed to parse JSON string for SD file save");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    return save_config_cjson_diff_to_sd(&parsed_cfg);
+}
+
+esp_err_t app_config_save_struct_to_sd(const app_config_t *cfg)
+{
+    if (cfg == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    return save_config_cjson_diff_to_sd(cfg);
 }
 

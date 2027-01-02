@@ -33,7 +33,7 @@ extern system_checklist_t g_system_checklist;
 void app_webserver_init(void);
 
 /**
- * @brief Запуск HTTP веб-сервера (если включен в конфигурации и заданы пользователь/пароль).
+ * @brief Запуск HTTP веб-сервера (если включен в конфигурации и настроена авторизация).
  * @return esp_err_t ESP_OK при успешном старте.
  */
 esp_err_t app_webserver_start(void);
@@ -53,7 +53,7 @@ bool app_webserver_is_running(void);
 
 /**
  * @brief Проверка, выполняются ли в конфигурации условия для активации веб-сервера.
- * @return true если webserver_enable == true и заполнены логин и пароль.
+ * @return true если webserver_enable == true и настроена аутентификация (Basic Auth или api_token).
  */
 bool app_webserver_is_enabled_in_config(void);
 

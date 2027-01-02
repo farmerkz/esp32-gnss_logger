@@ -241,6 +241,54 @@ void app_sdcard_log_dir_summary(void)
              g_wk, g_rd, g_sd, w_wk, w_rd, w_sd);
 }
 
+esp_err_t app_sdcard_get_info(app_sdcard_info_t *out)
+{
+    if (out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    memset(out, 0, sizeof(*out));
+    if (!s_sd_mounted || g_sd_mutex == NULL) {
+        return ESP_OK;
+    }
+
+    xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
+    if (!s_sd_mounted) {
+        xSemaphoreGive(g_sd_mutex);
+        return ESP_OK;
+    }
+
+    out->mounted = true;
+
+    uint64_t total = 0;
+    uint64_t free_bytes = 0;
+    esp_err_t info_ret = esp_vfs_fat_info(SD_MOUNT_POINT, &total, &free_bytes);
+    if (info_ret == ESP_OK) {
+        out->total_bytes = total;
+        out->free_bytes = free_bytes;
+    } else {
+        ESP_LOGW(TAG, "esp_vfs_fat_info failed: %s", esp_err_to_name(info_ret));
+    }
+
+    if (s_card != NULL) {
+        strncpy(out->card_name, s_card->cid.name, sizeof(out->card_name) - 1);
+        out->card_name[sizeof(out->card_name) - 1] = '\0';
+        out->sector_size_bytes = (uint32_t)s_card->csd.sector_size;
+        out->card_capacity_bytes = (uint64_t)s_card->csd.capacity * (uint64_t)s_card->csd.sector_size;
+        out->freq_khz = (uint32_t)s_card->real_freq_khz;
+    }
+
+    out->gps_wk_count = count_reg_files_locked(DIR_GPS_WK);
+    out->gps_rd_count = count_reg_files_locked(DIR_GPS_RD);
+    out->gps_sd_count = count_reg_files_locked(DIR_GPS_SD);
+    out->wifi_wk_count = count_reg_files_locked(DIR_WIFI_WK);
+    out->wifi_rd_count = count_reg_files_locked(DIR_WIFI_RD);
+    out->wifi_sd_count = count_reg_files_locked(DIR_WIFI_SD);
+
+    xSemaphoreGive(g_sd_mutex);
+    return ESP_OK;
+}
+
 static void cleanup_work_dir(const char *wk_dir, const char *rd_dir, bool is_gpx)
 {
     char filename[256];

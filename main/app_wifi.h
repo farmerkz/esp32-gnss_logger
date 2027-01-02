@@ -7,6 +7,7 @@
 #define APP_WIFI_H
 
 #include <stdbool.h>
+#include <stdint.h>
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -29,10 +30,45 @@ extern EventGroupHandle_t g_network_event_group;
 esp_err_t app_wifi_init(void);
 
 /**
+ * @brief Состояние конечного автомата WiFi STA.
+ */
+typedef enum {
+    APP_WIFI_STATE_IDLE = 0,
+    APP_WIFI_STATE_CONNECTING,
+    APP_WIFI_STATE_CONNECTED,
+    APP_WIFI_STATE_LOCKED
+} app_wifi_state_t;
+
+/**
+ * @brief Снимок текущего состояния и сетевых параметров WiFi STA.
+ */
+typedef struct {
+    bool connected;
+    app_wifi_state_t state;
+    char target_ssid[33];
+    char connected_ssid[33];
+    char ip[16];
+    char netmask[16];
+    char gateway[16];
+    int8_t rssi_dbm;
+    uint8_t channel;
+    char bssid[18];
+    int retry_count;
+    int last_disconnect_reason;
+    uint32_t event_bits;
+} app_wifi_status_t;
+
+/**
  * @brief Проверка текущего состояния подключения WiFi.
  * @return true если подключён и имеет IP-адрес.
  */
 bool app_wifi_is_connected(void);
+
+/**
+ * @brief Получение снимка текущего состояния WiFi STA.
+ * @param out Указатель на выходную структуру.
+ */
+void app_wifi_get_status(app_wifi_status_t *out);
 
 #ifdef __cplusplus
 }

@@ -54,6 +54,21 @@ void app_buzzer_play_tone(uint32_t freq_hz, uint32_t duration_ms);
  */
 void app_buzzer_play(app_buzzer_sound_t sound);
 
+/**
+ * @brief Асинхронная постановка системного звукового сигнала в очередь воспроизведения.
+ * @param sound Тип сигнала (APP_BUZZER_STARTUP, APP_BUZZER_FILE_ROTATE, APP_BUZZER_FTP_SUCCESS).
+ * @return esp_err_t ESP_OK при постановке, ESP_ERR_INVALID_STATE, ESP_ERR_INVALID_ARG или ESP_ERR_TIMEOUT.
+ */
+esp_err_t app_buzzer_play_async(app_buzzer_sound_t sound);
+
+/**
+ * @brief Асинхронная постановка одиночного тона в очередь воспроизведения.
+ * @param freq_hz Частота в Гц (0 для паузы или 100..10000).
+ * @param duration_ms Длительность в мс (1..2000).
+ * @return esp_err_t ESP_OK при постановке, ESP_ERR_INVALID_STATE, ESP_ERR_INVALID_ARG или ESP_ERR_TIMEOUT.
+ */
+esp_err_t app_buzzer_play_tone_async(uint32_t freq_hz, uint32_t duration_ms);
+
 #ifdef __cplusplus
 }
 #endif

@@ -40,6 +40,8 @@ typedef struct {
     char     webserver_user[32]; // Имя пользователя для веб-сервера
     char     webserver_passwd[64];// Пароль для доступа к веб-серверу
     uint32_t min_track_size;     // Минимальный размер GPX/CSV файла для переноса в .rd (байт, по умолчанию 1000)
+    char     api_token[64];      // Bearer-токен для REST API (пусто = не используется)
+    char     cors_origin[64];    // Разрешённый Origin для CORS (пусто = CORS отключён)
 } app_config_t;
 
 #define CONFIG_BACKUP_PATH "/sdcard/config.json.bak" // Путь к бэкапу конфигурации
@@ -91,6 +93,16 @@ esp_err_t app_config_save_nvs(void);
  * @return esp_err_t ESP_OK при успешном сохранении.
  */
 esp_err_t app_config_save_json_file_only(const char *json_str);
+
+/**
+ * @brief Сохранение переданной структуры конфигурации ТОЛЬКО в файл /sdcard/config.json
+ * с созданием резервной копии /sdcard/config.json.bak под защитой g_sd_mutex.
+ * В файл сохраняются только параметры, отличающиеся от значений по умолчанию.
+ * Оперативная конфигурация g_app_config и NVS текущего сеанса НЕ меняются.
+ * @param cfg Указатель на структуру конфигурации для сохранения.
+ * @return esp_err_t ESP_OK при успешном сохранении.
+ */
+esp_err_t app_config_save_struct_to_sd(const app_config_t *cfg);
 
 #ifdef __cplusplus
 }

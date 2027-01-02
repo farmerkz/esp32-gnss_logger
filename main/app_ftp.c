@@ -16,16 +16,20 @@
 
 #include "app_ftp.h"
 #include <stdio.h>
+#include <stdarg.h>
 #include <string.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <errno.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <stdlib.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 #include "app_config.h"
 #include "app_sdcard.h"
@@ -37,6 +41,22 @@ static const char *TAG = "FTP";
 
 static volatile bool s_ftp_shutdown = false;
 static volatile bool s_ftp_busy = false;
+static TaskHandle_t s_ftp_task_handle = NULL;
+static SemaphoreHandle_t s_ftp_stat_mutex = NULL;
+static volatile bool s_ftp_force_sync = false;
+static app_ftp_status_t s_ftp_status = {0};
+
+/* Запись короткого текста ошибки FTP-сессии в выходной буфер */
+static void set_ftp_err(char *err_buf, size_t err_len, const char *fmt, ...)
+{
+    if (err_buf == NULL || err_len == 0) {
+        return;
+    }
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(err_buf, err_len, fmt, args);
+    va_end(args);
+}
 
 /* =========================================================================
  * Вспомогательные функции FTP протокола
@@ -202,15 +222,21 @@ static bool parse_pasv_response(const char *resp, char *ip_out, int *port_out)
  * @param remote_filename Имя файла на FTP сервере (без пути).
  * @return true при успешной отправке.
  */
-static bool app_ftp_send_file(const char *local_path, const char *remote_filename)
+static bool app_ftp_send_file(const char *local_path, const char *remote_filename,
+                              char *err_buf, size_t err_len)
 {
+    if (err_buf != NULL && err_len > 0) {
+        err_buf[0] = '\0';
+    }
     if (s_ftp_shutdown || g_sd_mutex == NULL || !app_sdcard_is_mounted()) {
+        set_ftp_err(err_buf, err_len, "SD unavailable or shutdown");
         return false;
     }
 
     ftp_transfer_ctx_t *ctx = (ftp_transfer_ctx_t *)malloc(sizeof(ftp_transfer_ctx_t));
     if (ctx == NULL) {
         ESP_LOGE(TAG, "Failed to allocate FTP transfer context");
+        set_ftp_err(err_buf, err_len, "Out of memory");
         return false;
     }
 
@@ -241,12 +267,14 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
     if (gai_err != 0 || res == NULL) {
         ESP_LOGE(TAG, "getaddrinfo('%s':%s) failed: err=%d",
                  g_app_config.ftp_address, port_str, gai_err);
+        set_ftp_err(err_buf, err_len, "DNS failed (err=%d)", gai_err);
         goto cleanup;
     }
 
     ctrl_sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (ctrl_sock < 0) {
         ESP_LOGE(TAG, "socket() failed: errno=%d", errno);
+        set_ftp_err(err_buf, err_len, "Socket failed (errno=%d)", errno);
         freeaddrinfo(res);
         goto cleanup;
     }
@@ -259,6 +287,7 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
     if (connect(ctrl_sock, res->ai_addr, res->ai_addrlen) < 0) {
         ESP_LOGE(TAG, "connect() to %s:%d failed: errno=%d",
                  g_app_config.ftp_address, g_app_config.ftp_port, errno);
+        set_ftp_err(err_buf, err_len, "Connect failed (errno=%d)", errno);
         freeaddrinfo(res);
         goto cleanup;
     }
@@ -270,6 +299,7 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
     code = ftp_read_response(ctrl_sock, ctx->buf, sizeof(ctx->buf));
     if (code != 220) {
         ESP_LOGE(TAG, "FTP greeting failed, code=%d, resp='%.120s'", code, ctx->buf);
+        set_ftp_err(err_buf, err_len, "Greeting failed (code=%d)", code);
         goto cleanup;
     }
     ESP_LOGI(TAG, "FTP: Greeting 220 received");
@@ -282,6 +312,7 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
     if (code != 331) {
         ESP_LOGE(TAG, "USER '%s' rejected, code=%d, resp='%.80s'",
                  g_app_config.ftp_user, code, ctx->buf);
+        set_ftp_err(err_buf, err_len, "Auth USER failed (code=%d)", code);
         goto cleanup;
     }
 
@@ -290,6 +321,7 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
     if (code != 230) {
         ESP_LOGE(TAG, "PASS rejected (wrong credentials?), code=%d, resp='%.80s'",
                  code, ctx->buf);
+        set_ftp_err(err_buf, err_len, "Auth PASS failed (code=%d)", code);
         goto cleanup;
     }
     ESP_LOGI(TAG, "FTP: Logged in (220/230)");
@@ -308,6 +340,7 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
     code = send_cmd(ctrl_sock, "PASV\r\n", ctx->buf, sizeof(ctx->buf));
     if (code != 227) {
         ESP_LOGE(TAG, "PASV failed, code=%d, resp='%.80s'", code, ctx->buf);
+        set_ftp_err(err_buf, err_len, "PASV failed (code=%d)", code);
         goto cleanup;
     }
 
@@ -315,6 +348,7 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
     int  data_port = 0;
     if (!parse_pasv_response(ctx->buf, data_ip, &data_port)) {
         ESP_LOGE(TAG, "PASV parse failed, resp='%.80s'", ctx->buf);
+        set_ftp_err(err_buf, err_len, "PASV parse failed");
         goto cleanup;
     }
     ESP_LOGI(TAG, "FTP: PASV %s:%d", data_ip, data_port);
@@ -322,6 +356,7 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
     data_sock = socket(AF_INET, SOCK_STREAM, 0);
     if (data_sock < 0) {
         ESP_LOGE(TAG, "data socket() failed: errno=%d", errno);
+        set_ftp_err(err_buf, err_len, "Data socket failed (errno=%d)", errno);
         goto cleanup;
     }
     setsockopt(data_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -333,12 +368,14 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
     data_addr.sin_port   = htons(data_port);
     if (inet_pton(AF_INET, data_ip, &data_addr.sin_addr) != 1) {
         ESP_LOGE(TAG, "Invalid PASV IP address: '%s'", data_ip);
+        set_ftp_err(err_buf, err_len, "Invalid PASV IP");
         goto cleanup;
     }
 
     if (connect(data_sock, (struct sockaddr *)&data_addr, sizeof(data_addr)) < 0) {
         ESP_LOGE(TAG, "data connect() to %s:%d failed: errno=%d",
                  data_ip, data_port, errno);
+        set_ftp_err(err_buf, err_len, "Data connect failed (errno=%d)", errno);
         goto cleanup;
     }
 
@@ -368,6 +405,7 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
     if (code != 125 && code != 150) {
         ESP_LOGE(TAG, "STOR '%s' rejected, code=%d, resp='%.80s'",
                  ctx->partial_name, code, ctx->buf);
+        set_ftp_err(err_buf, err_len, "STOR rejected (code=%d)", code);
         goto cleanup;
     }
     ESP_LOGI(TAG, "FTP: STOR '%s' accepted (%d)", ctx->partial_name, code);
@@ -383,6 +421,7 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
 
     if (f == NULL) {
         ESP_LOGE(TAG, "fopen('%s') failed: errno=%d", local_path, errno);
+        set_ftp_err(err_buf, err_len, "File open failed (errno=%d)", errno);
         goto cleanup;
     }
 
@@ -408,6 +447,7 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
 
         if (aborted) {
             ESP_LOGW(TAG, "FTP: Read aborted due to shutdown/unmount on '%s'", local_path);
+            set_ftp_err(err_buf, err_len, "Read aborted (shutdown/unmount)");
             send_ok = false;
             break;
         }
@@ -415,12 +455,14 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
         if (r == 0) {
             if (read_err) {
                 ESP_LOGE(TAG, "fread error on '%s'", local_path);
+                set_ftp_err(err_buf, err_len, "File read error");
                 send_ok = false;
             }
             break;
         }
 
         if (!send_all(data_sock, ctx->file_buf, r)) {
+            set_ftp_err(err_buf, err_len, "Data send failed (errno=%d)", errno);
             send_ok = false;
             break;
         }
@@ -430,10 +472,16 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
     xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
     if (app_sdcard_is_mounted()) {
         if (ferror(f) != 0) {
+            if (send_ok) {
+                set_ftp_err(err_buf, err_len, "File read error on close");
+            }
             send_ok = false;
         }
         fclose(f);
     } else {
+        if (send_ok) {
+            set_ftp_err(err_buf, err_len, "SD unmounted on close");
+        }
         send_ok = false;
     }
     f = NULL;
@@ -452,6 +500,9 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
     if (code != 226 && code != 250) {
         ESP_LOGE(TAG, "After data transfer: expected 226/250, got code=%d, resp='%.80s'",
                  code, ctx->buf);
+        if (send_ok) {
+            set_ftp_err(err_buf, err_len, "Bad 226 response (code=%d)", code);
+        }
         send_ok = false;
     }
 
@@ -466,12 +517,14 @@ static bool app_ftp_send_file(const char *local_path, const char *remote_filenam
         code = send_cmd(ctrl_sock, ctx->cmd, ctx->buf, sizeof(ctx->buf));
         if (code != 350) {
             ESP_LOGW(TAG, "RNFR '%s' failed, code=%d", ctx->partial_name, code);
+            set_ftp_err(err_buf, err_len, "RNFR failed (code=%d)", code);
             send_ok = false;
         } else {
             snprintf(ctx->cmd, sizeof(ctx->cmd), "RNTO %s\r\n", ctx->final_name);
             code = send_cmd(ctrl_sock, ctx->cmd, ctx->buf, sizeof(ctx->buf));
             if (code != 250) {
                 ESP_LOGW(TAG, "RNTO '%s' failed, code=%d", ctx->final_name, code);
+                set_ftp_err(err_buf, err_len, "RNTO failed (code=%d)", code);
                 send_ok = false;
             } else {
                 ESP_LOGI(TAG, "Remote rename: '%s' -> '%s'", ctx->partial_name, ctx->final_name);
@@ -570,8 +623,20 @@ static bool has_files_for_upload(void)
  * @param dst_dir  Назначение (папка .sd).
  * @return true если был загружен хотя бы один файл.
  */
-static bool app_ftp_upload_dir(const char *src_dir, const char *dst_dir)
+static bool app_ftp_upload_dir(const char *src_dir, const char *dst_dir,
+                               uint32_t *out_uploaded, uint32_t *out_failed,
+                               char *err_buf, size_t err_len)
 {
+    if (out_uploaded != NULL) {
+        *out_uploaded = 0;
+    }
+    if (out_failed != NULL) {
+        *out_failed = 0;
+    }
+    if (err_buf != NULL && err_len > 0) {
+        err_buf[0] = '\0';
+    }
+
     if (g_sd_mutex == NULL || !app_sdcard_is_mounted()) {
         return false;
     }
@@ -624,7 +689,7 @@ static bool app_ftp_upload_dir(const char *src_dir, const char *dst_dir)
         snprintf(remote_path, sizeof(remote_path), "%s%s", remote_dir, filename);
 
         /* Шаг 2: отправка по FTP (без удержания мьютекса на сетевых операциях) */
-        if (app_ftp_send_file(src_path, remote_path)) {
+        if (app_ftp_send_file(src_path, remote_path, err_buf, err_len)) {
             /* Шаг 3: под мьютексом безопасно перемещаем файл в папку .sd (с unlink в FatFs) */
             esp_err_t ren_err = ESP_FAIL;
             xSemaphoreTake(g_sd_mutex, portMAX_DELAY);
@@ -635,12 +700,22 @@ static bool app_ftp_upload_dir(const char *src_dir, const char *dst_dir)
 
             if (ren_err != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to move uploaded file '%s' -> '%s'", src_path, dst_path);
+                if (out_failed != NULL) {
+                    (*out_failed)++;
+                }
+                set_ftp_err(err_buf, err_len, "Local move to .sd failed");
                 break;
             }
             ESP_LOGI(TAG, "Uploaded & moved: %s", filename);
+            if (out_uploaded != NULL) {
+                (*out_uploaded)++;
+            }
             any_uploaded = true;
         } else {
             ESP_LOGW(TAG, "FTP send failed for: %s. Aborting upload session.", filename);
+            if (out_failed != NULL) {
+                (*out_failed)++;
+            }
             break;
         }
     }
@@ -665,10 +740,15 @@ static void app_ftp_task(void *pvParameters)
              g_app_config.gps_send, g_app_config.wifi_send);
 
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        uint32_t notified = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
 
         if (s_ftp_shutdown) {
             continue;
+        }
+
+        bool force_sync = (notified > 0 || s_ftp_force_sync);
+        if (force_sync) {
+            s_ftp_force_sync = false;
         }
 
         EventBits_t bits = xEventGroupGetBits(g_network_event_group);
@@ -678,7 +758,7 @@ static void app_ftp_task(void *pvParameters)
 
         TickType_t now = xTaskGetTickCount();
 
-        if (!just_connected && (now - last_ftp_check < pdMS_TO_TICKS(30000))) {
+        if (!just_connected && !force_sync && (now - last_ftp_check < pdMS_TO_TICKS(30000))) {
             continue;
         }
 
@@ -714,23 +794,102 @@ static void app_ftp_task(void *pvParameters)
         ESP_LOGI(TAG, "Starting FTP upload session to %s:%d",
                  g_app_config.ftp_address, g_app_config.ftp_port);
 
+        if (s_ftp_stat_mutex != NULL) {
+            xSemaphoreTake(s_ftp_stat_mutex, portMAX_DELAY);
+            s_ftp_status.busy = true;
+            xSemaphoreGive(s_ftp_stat_mutex);
+        }
+
+        uint32_t session_uploaded = 0;
+        uint32_t session_failed = 0;
+        char session_error[sizeof(s_ftp_status.last_error)] = "";
         bool any_uploaded = false;
+
         if (g_app_config.gps_send) {
-            if (app_ftp_upload_dir(DIR_GPS_RD, DIR_GPS_SD)) {
+            uint32_t up = 0;
+            uint32_t fail = 0;
+            char dir_err[sizeof(s_ftp_status.last_error)] = "";
+            if (app_ftp_upload_dir(DIR_GPS_RD, DIR_GPS_SD, &up, &fail, dir_err, sizeof(dir_err))) {
                 any_uploaded = true;
+            }
+            session_uploaded += up;
+            session_failed += fail;
+            if (fail > 0 && dir_err[0] != '\0') {
+                strncpy(session_error, dir_err, sizeof(session_error) - 1);
+                session_error[sizeof(session_error) - 1] = '\0';
             }
         }
 
         if (g_app_config.wifi_send) {
-            if (app_ftp_upload_dir(DIR_WIFI_RD, DIR_WIFI_SD)) {
+            uint32_t up = 0;
+            uint32_t fail = 0;
+            char dir_err[sizeof(s_ftp_status.last_error)] = "";
+            if (app_ftp_upload_dir(DIR_WIFI_RD, DIR_WIFI_SD, &up, &fail, dir_err, sizeof(dir_err))) {
                 any_uploaded = true;
             }
+            session_uploaded += up;
+            session_failed += fail;
+            if (fail > 0 && dir_err[0] != '\0') {
+                strncpy(session_error, dir_err, sizeof(session_error) - 1);
+                session_error[sizeof(session_error) - 1] = '\0';
+            }
+        }
+
+        time_t wall_now = time(NULL);
+        int64_t uptime_sec = esp_timer_get_time() / 1000000LL;
+
+        if (s_ftp_stat_mutex != NULL) {
+            xSemaphoreTake(s_ftp_stat_mutex, portMAX_DELAY);
+            s_ftp_status.busy = false;
+            s_ftp_status.last_session_ts = (int64_t)wall_now;
+            s_ftp_status.last_session_uptime_sec = uptime_sec;
+            s_ftp_status.last_uploaded_count = session_uploaded;
+            s_ftp_status.last_failed_count = session_failed;
+            s_ftp_status.total_uploaded_count += session_uploaded;
+            s_ftp_status.total_failed_count += session_failed;
+            if (session_failed == 0) {
+                s_ftp_status.last_error[0] = '\0';
+            } else if (session_error[0] != '\0') {
+                strncpy(s_ftp_status.last_error, session_error, sizeof(s_ftp_status.last_error) - 1);
+                s_ftp_status.last_error[sizeof(s_ftp_status.last_error) - 1] = '\0';
+            } else {
+                strncpy(s_ftp_status.last_error, "Upload failed", sizeof(s_ftp_status.last_error) - 1);
+                s_ftp_status.last_error[sizeof(s_ftp_status.last_error) - 1] = '\0';
+            }
+            xSemaphoreGive(s_ftp_stat_mutex);
         }
 
         if (any_uploaded && g_app_config.ftp_beep) {
             app_buzzer_play(APP_BUZZER_FTP_SUCCESS);
         }
     }
+}
+
+void app_ftp_get_status(app_ftp_status_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    if (s_ftp_stat_mutex == NULL) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    if (xSemaphoreTake(s_ftp_stat_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+        *out = s_ftp_status;
+        xSemaphoreGive(s_ftp_stat_mutex);
+    } else {
+        memset(out, 0, sizeof(*out));
+    }
+}
+
+esp_err_t app_ftp_trigger_sync(void)
+{
+    if (s_ftp_shutdown || s_ftp_task_handle == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_ftp_force_sync = true;
+    xTaskNotifyGive(s_ftp_task_handle);
+    return ESP_OK;
 }
 
 void app_ftp_shutdown(void)
@@ -751,6 +910,22 @@ esp_err_t app_ftp_init(void)
 {
     s_ftp_shutdown = false;
     s_ftp_busy = false;
-    xTaskCreatePinnedToCore(app_ftp_task, "ftp_task", 8192, NULL, 2, NULL, 0);
+    s_ftp_force_sync = false;
+    memset(&s_ftp_status, 0, sizeof(s_ftp_status));
+
+    if (s_ftp_stat_mutex == NULL) {
+        s_ftp_stat_mutex = xSemaphoreCreateMutex();
+        if (s_ftp_stat_mutex == NULL) {
+            ESP_LOGE(TAG, "Failed to create FTP status mutex");
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
+    BaseType_t rc = xTaskCreatePinnedToCore(app_ftp_task, "ftp_task", 8192, NULL, 2, &s_ftp_task_handle, 0);
+    if (rc != pdPASS) {
+        s_ftp_task_handle = NULL;
+        ESP_LOGE(TAG, "Failed to create FTP task");
+        return ESP_ERR_NO_MEM;
+    }
     return ESP_OK;
 }

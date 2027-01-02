@@ -15,6 +15,7 @@ config.json
 config*.json
 .env
 .env.*
+!.env.example
 secrets/
 secrets.*
 credentials.*

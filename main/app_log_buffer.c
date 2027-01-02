@@ -20,6 +20,7 @@ static char s_log_buffer[LOG_BUFFER_SIZE];
 static size_t s_head = 0;
 static size_t s_tail = 0;
 static bool s_full = false;
+static uint64_t s_total_written = 0;
 
 static size_t s_sd_tail = 0;
 static bool s_sd_empty = true;
@@ -243,6 +244,7 @@ static void ring_push_locked(const char *data, size_t len, bool track_sd)
         }
         s_log_buffer[s_head] = data[i];
         s_head = (s_head + 1) % LOG_BUFFER_SIZE;
+        s_total_written++;
         if (track_sd) {
             s_sd_empty = false;
         }
@@ -350,6 +352,7 @@ void app_log_buffer_init(void)
     s_head = 0;
     s_tail = 0;
     s_full = false;
+    s_total_written = 0;
     s_sd_tail = 0;
     s_sd_empty = true;
     s_line_accum_len = 0;
@@ -417,9 +420,66 @@ size_t app_log_buffer_read_for_sd(char *buffer, size_t max_len)
     return bytes_copied;
 }
 
+size_t app_log_buffer_read_chunk(uint64_t *cursor, uint64_t *end_pos, char *out_buf, size_t max_len)
+{
+    if (cursor == NULL || end_pos == NULL || out_buf == NULL || max_len == 0) {
+        return 0;
+    }
+
+    size_t copied = 0;
+    if (s_log_mutex != NULL && xSemaphoreTake(s_log_mutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+        size_t avail = s_full ? LOG_BUFFER_SIZE
+                              : ((s_head >= s_tail) ? (s_head - s_tail)
+                                                    : (LOG_BUFFER_SIZE - s_tail + s_head));
+        uint64_t oldest_seq = (s_total_written >= (uint64_t)avail)
+                                  ? (s_total_written - (uint64_t)avail)
+                                  : 0;
+
+        if (*cursor == 0 && *end_pos == 0) {
+            *cursor = oldest_seq;
+            *end_pos = s_total_written;
+        }
+
+        /* Защита от перетирания: если буфер успел обернуться, сдвигаем курсор на хвост */
+        if (*cursor < oldest_seq) {
+            *cursor = oldest_seq;
+        }
+
+        if (*cursor < *end_pos) {
+            uint64_t limit = (*end_pos <= s_total_written) ? *end_pos : s_total_written;
+            if (*cursor < limit) {
+                size_t to_copy = (size_t)(limit - *cursor);
+                if (to_copy > max_len) {
+                    to_copy = max_len;
+                }
+
+                /* При dist_from_head == LOG_BUFFER_SIZE остаток равен 0, и idx указывает на s_head */
+                size_t dist_from_head = (size_t)(s_total_written - *cursor);
+                size_t idx = (s_head + LOG_BUFFER_SIZE - (dist_from_head % LOG_BUFFER_SIZE)) % LOG_BUFFER_SIZE;
+                size_t first_part = LOG_BUFFER_SIZE - idx;
+
+                if (to_copy <= first_part) {
+                    memcpy(out_buf, &s_log_buffer[idx], to_copy);
+                } else {
+                    memcpy(out_buf, &s_log_buffer[idx], first_part);
+                    memcpy(out_buf + first_part, &s_log_buffer[0], to_copy - first_part);
+                }
+
+                *cursor += to_copy;
+                copied = to_copy;
+            }
+        }
+
+        xSemaphoreGive(s_log_mutex);
+    }
+
+    return copied;
+}
+
 void app_log_buffer_clear(void)
 {
-    /* Сбрасываем только веб-окно, не теряя несохранённые для SD-карты строки */
+    /* Сбрасываем только веб-окно, не теряя несохранённые для SD-карты строки;
+     * s_total_written не обнуляем, чтобы не нарушать монотонные курсоры чтения. */
     if (s_log_mutex && xSemaphoreTake(s_log_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         s_tail = s_head;
         s_full = false;
